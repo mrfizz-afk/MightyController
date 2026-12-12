@@ -55,6 +55,13 @@ data class RemoteCommand(
     val builtin: Boolean = true,
 )
 data class RemoteFile(val name: String, val sizeBytes: Long)
+data class RemoteWindow(val hwnd: Long, val title: String, val onDesktop2: Boolean)
+data class Desktop2State(
+    val driverInstalled: Boolean = false,
+    val virtualActive: Boolean = false,
+    val monitorCount: Int = 1,
+    val isolatedInput: Boolean = true,
+)
 data class TransferProgress(val filename: String, val direction: String, val progress: Float, val active: Boolean)
 data class DiskStatItem(
     val mount: String,
@@ -125,6 +132,12 @@ class OneControllClient(private val context: Context) {
 
     private val _monitorCount = MutableStateFlow(1)
     val monitorCount = _monitorCount.asStateFlow()
+
+    private val _desktop2State = MutableStateFlow(Desktop2State())
+    val desktop2State = _desktop2State.asStateFlow()
+
+    private val _remoteWindows = MutableStateFlow<List<RemoteWindow>>(emptyList())
+    val remoteWindows = _remoteWindows.asStateFlow()
 
     private val _commands = MutableStateFlow<List<RemoteCommand>>(emptyList())
     val commands = _commands.asStateFlow()
@@ -320,6 +333,31 @@ class OneControllClient(private val context: Context) {
                             _volumeLevel.value = json.optInt("level", 50).coerceIn(0, 100)
                             _volumeMuted.value = json.optBoolean("muted", false)
                         }
+                        "desktop2_status" -> {
+                            val count = json.optInt("monitor_count", 1).coerceAtLeast(1)
+                            _monitorCount.value = count
+                            _desktop2State.value = Desktop2State(
+                                driverInstalled = json.optBoolean("driver_installed", false),
+                                virtualActive = json.optBoolean("virtual_active", false),
+                                monitorCount = count,
+                                isolatedInput = json.optBoolean("isolated_input", true),
+                            )
+                        }
+                        "windows" -> {
+                            val arr = json.optJSONArray("windows") ?: JSONArray()
+                            val list = mutableListOf<RemoteWindow>()
+                            for (i in 0 until arr.length()) {
+                                val w = arr.getJSONObject(i)
+                                list.add(
+                                    RemoteWindow(
+                                        hwnd = w.optLong("hwnd", 0L),
+                                        title = w.optString("title", ""),
+                                        onDesktop2 = w.optBoolean("on_desktop2", false),
+                                    )
+                                )
+                            }
+                            _remoteWindows.value = list
+                        }
                         "clipboard" -> {
                             val clip = json.optString("text", "")
                             _clipboardFromPc.tryEmit(clip)
@@ -507,6 +545,22 @@ class OneControllClient(private val context: Context) {
 
     fun setPhoneMic(enabled: Boolean) = sendJson(JSONObject().put("type", "set_phone_mic").put("enabled", enabled))
     fun setPhoneCamera(enabled: Boolean) = sendJson(JSONObject().put("type", "set_phone_camera").put("enabled", enabled))
+    fun setDesktop2(enabled: Boolean) = sendJson(JSONObject().put("type", "set_desktop2").put("enabled", enabled))
+    fun setDesktop2InputMode(isolated: Boolean) = sendJson(JSONObject().put("type", "set_desktop2_input_mode").put("isolated", isolated))
+    fun requestDesktop2Status() = sendJson(JSONObject().put("type", "request_desktop2_status"))
+    fun requestWindows() = sendJson(JSONObject().put("type", "request_windows"))
+    fun moveWindow(hwnd: Long, monitorIndex: Int) = sendJson(
+        JSONObject()
+            .put("type", "move_window")
+            .put("hwnd", hwnd)
+            .put("monitor_index", monitorIndex)
+    )
+    fun launchOnDesktop2(command: String) = sendJson(
+        JSONObject()
+            .put("type", "launch_on_desktop2")
+            .put("command", command)
+    )
+    fun installVirtualDisplay() = sendJson(JSONObject().put("type", "install_virtual_display"))
     fun setStatsStream(enabled: Boolean, intervalMs: Long = 1000L) = sendJson(
         JSONObject()
             .put("type", "set_stats_stream")
