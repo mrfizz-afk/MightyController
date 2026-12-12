@@ -1,0 +1,32 @@
+export struct TrustedDeviceItem {
+    id: string,
+    name: string,
+    paired-at: string,
+    connected: bool,
+}
+
+export struct FileTransferItem {
+    id: string,
+    filename: string,
+    direction: string, // "incoming" | "outgoing"
+    size-label: string,
+    progress: float,   // 0.0 .. 1.0
+    status: string,    // "Completed" | "Transferring" | "Failed"
+    timestamp: string,
+}
+
+export struct CustomCommandItem {
+    id: string,
+    name: string,
+    command: string,
+    description: string,
+    builtin: bool,
+    destructive: bool,
+    enabled: bool,
+}
+
+export struct ActivityItem {
+    timestamp: string,
+    category: string,
+    message: string,
+}

@@ -1,0 +1,361 @@
+import { Theme } from "theme.slint";
+import { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem } from "models.slint";
+import { IconWifi, IconMouse, IconFolder, IconTerminal } from "icons.slint";
+import { OverviewView } from "views/overview.slint";
+import { RemoteView } from "views/remote.slint";
+import { FilesView } from "views/files.slint";
+import { CommandsView } from "views/commands.slint";
+
+export { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem }
+
+component NavRailItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> badge-active: false;
+    callback clicked();
+
+    height: 40px;
+    border-radius: Theme.radius-sm;
+    background: root.selected ? Theme.accent-muted : (ta.has-hover ? Theme.bg-hover : transparent);
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.accent-border;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 10px;
+            @children
+            Text {
+                text: root.label;
+                color: root.selected ? Theme.text-primary : Theme.text-secondary;
+                font-size: Theme.font-sm;
+                font-weight: root.selected ? 600 : 500;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.badge-active : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 4px;
+                background: Theme.accent;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "OneControll";
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 820px;
+    min-height: 540px;
+    background: Theme.bg-canvas;
+
+    // Navigation: 0=Overview, 1=Remote & Screen, 2=File Share, 3=Commands
+    in-out property <int> active-tab: 0;
+
+    // Host & Pairing state
+    in property <string> pc-name: "Windows PC";
+    in property <string> lan-address: "127.0.0.1:7878";
+    in property <string> pairing-pin: "000 000";
+    in property <image> qr-image;
+    in property <bool> server-running: false;
+    in property <string> connected-device-name: "";
+    in property <[TrustedDeviceItem]> trusted-devices;
+    in property <string> clipboard-preview: "";
+
+    // Remote & Screen Share state
+    in-out property <bool> allow-mouse: true;
+    in-out property <bool> allow-keyboard: true;
+    in-out property <bool> allow-clipboard: true;
+    in property <bool> screen-share-active: false;
+    in-out property <int> screen-fps: 30;
+    in-out property <int> screen-quality: 65;
+    in property <string> screen-resolution: "Primary monitor";
+    in property <bool> phone-mic-active: false;
+    in-out property <bool> phone-mic-muted: true;
+    in property <int> phone-mic-level: 0;
+    in property <string> audio-output-device: "Default Speakers";
+    in property <bool> phone-camera-active: false;
+    in property <bool> virtual-cam-active: false;
+    in property <image> phone-camera-frame;
+    in property <string> camera-stream-url: "http://127.0.0.1:7878/camera";
+    in property <[ActivityItem]> recent-activity;
+
+    // File Share state
+    in property <string> download-dir: "";
+    in property <[FileTransferItem]> transfers;
+
+    // Commands state
+    in property <[CustomCommandItem]> commands;
+
+    // Transient status message
+    in property <string> status-banner: "";
+
+    // Callbacks wired to Rust backend
+    callback regenerate-pin();
+    callback copy-address();
+    callback revoke-device(string);
+    callback push-clipboard();
+    callback permissions-changed();
+    callback toggle-screen-share();
+    callback set-screen-fps(int);
+    callback set-screen-quality(int);
+    callback toggle-mic-mute(bool);
+    callback cycle-audio-output();
+    callback install-virtual-mic();
+    callback toggle-virtual-cam();
+    callback rotate-camera();
+    callback mirror-camera();
+    callback copy-camera-url();
+    callback open-download-folder();
+    callback clear-transfer-history();
+    callback run-command(string);
+    callback toggle-command(string, bool);
+    callback delete-command(string);
+    callback add-command(string, string, string);
+
+    HorizontalLayout {
+        // Left navigation rail
+        Rectangle {
+            width: 224px;
+            background: Theme.bg-rail;
+
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-xs;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: Theme.space-xs;
+
+                    // Brand mark
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-top: 6px;
+                        padding-bottom: 18px;
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 7px;
+                            background: Theme.accent-muted;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+
+                            Rectangle {
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                x: 8px;
+                                y: 8px;
+                                background: Theme.accent;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: "OneControll";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-md;
+                                font-weight: 700;
+                            }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "Connection";
+                        selected: root.active-tab == 0;
+                        badge-active: root.connected-device-name != "";
+                        clicked => { root.active-tab = 0; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconWifi { icon-color: root.active-tab == 0 ? Theme.accent : Theme.text-secondary; }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "Remote & Screen";
+                        selected: root.active-tab == 1;
+                        badge-active: root.screen-share-active;
+                        clicked => { root.active-tab = 1; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconMouse { icon-color: root.active-tab == 1 ? Theme.accent : Theme.text-secondary; }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "File Share";
+                        selected: root.active-tab == 2;
+                        clicked => { root.active-tab = 2; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconFolder { icon-color: root.active-tab == 2 ? Theme.accent : Theme.text-secondary; }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "Commands";
+                        selected: root.active-tab == 3;
+                        clicked => { root.active-tab = 3; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconTerminal { icon-color: root.active-tab == 3 ? Theme.accent : Theme.text-secondary; }
+                        }
+                    }
+                }
+
+                // Bottom LAN host status footer
+                Rectangle {
+                    height: 62px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    background: root.server-running ? Theme.success : Theme.danger;
+                                }
+                            }
+                            Text {
+                                text: root.server-running ? "LAN host online" : "LAN host offline";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-xs;
+                                font-weight: 600;
+                            }
+                        }
+
+                        Text {
+                            text: root.lan-address;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            font-family: "Consolas";
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hairline rail divider
+        Rectangle {
+            width: 1px;
+            background: Theme.border-subtle;
+        }
+
+        // Main workspace
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            if root.status-banner != "" : Rectangle {
+                height: 36px;
+                background: Theme.accent-muted;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-xl;
+                    padding-right: Theme.space-xl;
+                    Text {
+                        text: root.status-banner;
+                        color: Theme.accent-hover;
+                        font-size: Theme.font-xs;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.active-tab == 0 : OverviewView {
+                vertical-stretch: 1;
+                pc-name: root.pc-name;
+                lan-address: root.lan-address;
+                pairing-pin: root.pairing-pin;
+                qr-image: root.qr-image;
+                server-running: root.server-running;
+                connected-device-name: root.connected-device-name;
+                trusted-devices: root.trusted-devices;
+                clipboard-preview: root.clipboard-preview;
+                regenerate-pin => { root.regenerate-pin(); }
+                copy-address => { root.copy-address(); }
+                revoke-device(id) => { root.revoke-device(id); }
+                push-clipboard => { root.push-clipboard(); }
+            }
+
+            if root.active-tab == 1 : RemoteView {
+                vertical-stretch: 1;
+                allow-mouse <=> root.allow-mouse;
+                allow-keyboard <=> root.allow-keyboard;
+                allow-clipboard <=> root.allow-clipboard;
+                screen-share-active: root.screen-share-active;
+                screen-fps <=> root.screen-fps;
+                screen-quality <=> root.screen-quality;
+                screen-resolution: root.screen-resolution;
+                phone-mic-active: root.phone-mic-active;
+                phone-mic-muted <=> root.phone-mic-muted;
+                phone-mic-level: root.phone-mic-level;
+                audio-output-device: root.audio-output-device;
+                phone-camera-active: root.phone-camera-active;
+                virtual-cam-active: root.virtual-cam-active;
+                phone-camera-frame: root.phone-camera-frame;
+                camera-stream-url: root.camera-stream-url;
+                recent-activity: root.recent-activity;
+                permissions-changed => { root.permissions-changed(); }
+                toggle-screen-share => { root.toggle-screen-share(); }
+                set-screen-fps(fps) => { root.set-screen-fps(fps); }
+                set-screen-quality(q) => { root.set-screen-quality(q); }
+                toggle-mic-mute(m) => { root.toggle-mic-mute(m); }
+                cycle-audio-output => { root.cycle-audio-output(); }
+                install-virtual-mic => { root.install-virtual-mic(); }
+                toggle-virtual-cam => { root.toggle-virtual-cam(); }
+                rotate-camera => { root.rotate-camera(); }
+                mirror-camera => { root.mirror-camera(); }
+                copy-camera-url => { root.copy-camera-url(); }
+            }
+
+            if root.active-tab == 2 : FilesView {
+                vertical-stretch: 1;
+                download-dir: root.download-dir;
+                transfers: root.transfers;
+                open-download-folder => { root.open-download-folder(); }
+                clear-transfer-history => { root.clear-transfer-history(); }
+            }
+
+            if root.active-tab == 3 : CommandsView {
+                vertical-stretch: 1;
+                commands: root.commands;
+                run-command(id) => { root.run-command(id); }
+                toggle-command(id, en) => { root.toggle-command(id, en); }
+                delete-command(id) => { root.delete-command(id); }
+                add-command(n, s, d) => { root.add-command(n, s, d); }
+            }
+        }
+    }
+}

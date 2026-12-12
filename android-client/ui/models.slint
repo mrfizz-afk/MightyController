@@ -1,0 +1,24 @@
+export struct DiscoveredPcItem {
+    pc-name: string,
+    ip: string,
+    port: int,
+}
+
+export struct SavedPcItem {
+    pc-name: string,
+    ip: string,
+    port: int,
+    token: string,
+}
+
+export struct RemoteCommandItem {
+    id: string,
+    name: string,
+    description: string,
+    destructive: bool,
+}
+
+export struct RemoteFileItem {
+    name: string,
+    size-label: string,
+}

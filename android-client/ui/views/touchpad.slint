@@ -1,0 +1,200 @@
+import { Theme } from "../theme.slint";
+import { M3Button, M3Chip, M3TextField, TonalCard } from "../components.slint";
+
+export component TouchpadView inherits VerticalLayout {
+    in-out property <string> keyboard-text;
+    in property <bool> connected: false;
+
+    callback mouse-move(int, int);
+    callback mouse-click(string, bool);
+    callback mouse-scroll(int, int);
+    callback send-text(string);
+    callback press-key(string);
+    callback pull-clipboard();
+    callback push-clipboard(string);
+
+    padding: Theme.space-md;
+    spacing: Theme.space-sm;
+
+    // Large gesture trackpad surface
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 240px;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: pad.pressed ? Theme.accent-border : Theme.border-subtle;
+
+        animate border-color { duration: 150ms; easing: ease-out; }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: root.connected ? "Touchpad" : "Not connected";
+                color: Theme.text-muted;
+                font-size: Theme.title-md;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.connected ? "Drag to move cursor · Tap to click" : "Tap Connect above to pair with your PC";
+                color: Theme.text-muted;
+                font-size: Theme.label-sm;
+                horizontal-alignment: center;
+            }
+        }
+
+        pad := TouchArea {
+            enabled: root.connected;
+            property <length> last-x: 0px;
+            property <length> last-y: 0px;
+            property <bool> did-drag: false;
+
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    self.last-x = self.mouse-x;
+                    self.last-y = self.mouse-y;
+                    self.did-drag = false;
+                } else if (ev.kind == PointerEventKind.up && !self.did-drag) {
+                    root.mouse-click("left", false);
+                }
+            }
+
+            moved => {
+                if (self.pressed) {
+                    if (abs((self.mouse-x - self.last-x) / 1px) >= 1.5 || abs((self.mouse-y - self.last-y) / 1px) >= 1.5) {
+                        self.did-drag = true;
+                        root.mouse-move(
+                            round((self.mouse-x - self.last-x) / 1px * 1.6),
+                            round((self.mouse-y - self.last-y) / 1px * 1.6)
+                        );
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    }
+                }
+            }
+        }
+    }
+
+    // Mouse buttons & scroll thumb bar (all >= 48px touch targets)
+    HorizontalLayout {
+        spacing: Theme.space-sm;
+
+        M3Button {
+            label: "Left Click";
+            variant: "tonal";
+            horizontal-stretch: 2;
+            enabled: root.connected;
+            clicked => { root.mouse-click("left", false); }
+        }
+
+        M3Button {
+            label: "Scroll ↑";
+            variant: "outlined";
+            horizontal-stretch: 1;
+            enabled: root.connected;
+            clicked => { root.mouse-scroll(0, -3); }
+        }
+
+        M3Button {
+            label: "Scroll ↓";
+            variant: "outlined";
+            horizontal-stretch: 1;
+            enabled: root.connected;
+            clicked => { root.mouse-scroll(0, 3); }
+        }
+
+        M3Button {
+            label: "Right";
+            variant: "tonal";
+            horizontal-stretch: 1;
+            enabled: root.connected;
+            clicked => { root.mouse-click("right", false); }
+        }
+    }
+
+    // Keyboard input row
+    TonalCard {
+        VerticalLayout {
+            padding: Theme.space-sm;
+            spacing: Theme.space-sm;
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                M3TextField {
+                    text <=> root.keyboard-text;
+                    placeholder: "Type text to PC...";
+                    horizontal-stretch: 1;
+                    accepted => {
+                        if (root.keyboard-text != "") {
+                            root.send-text(root.keyboard-text);
+                            root.keyboard-text = "";
+                        }
+                    }
+                }
+
+                M3Button {
+                    label: "Send";
+                    variant: "filled";
+                    enabled: root.connected && root.keyboard-text != "";
+                    clicked => {
+                        root.send-text(root.keyboard-text);
+                        root.keyboard-text = "";
+                    }
+                }
+            }
+
+            // Quick keys row
+            HorizontalLayout {
+                spacing: 6px;
+                M3Chip {
+                    label: "Enter";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("enter"); }
+                }
+                M3Chip {
+                    label: "Back";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("backspace"); }
+                }
+                M3Chip {
+                    label: "Esc";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("escape"); }
+                }
+                M3Chip {
+                    label: "Win";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("win"); }
+                }
+            }
+
+            // Media & Volume row
+            HorizontalLayout {
+                spacing: 6px;
+                M3Chip {
+                    label: "Play/Pause";
+                    horizontal-stretch: 2;
+                    clicked => { root.press-key("media_play_pause"); }
+                }
+                M3Chip {
+                    label: "Vol -";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("volume_down"); }
+                }
+                M3Chip {
+                    label: "Vol +";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("volume_up"); }
+                }
+                M3Chip {
+                    label: "Mute";
+                    horizontal-stretch: 1;
+                    clicked => { root.press-key("volume_mute"); }
+                }
+            }
+        }
+    }
+}

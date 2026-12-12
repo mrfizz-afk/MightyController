@@ -1,0 +1,277 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { TrustedDeviceItem } from "../models.slint";
+import { SurfacePanel, StatusPill, ActionButton, SectionHeader, EmptyState } from "../components.slint";
+import { IconPhone, IconClipboard } from "../icons.slint";
+
+export component OverviewView inherits ScrollView {
+    in property <string> pc-name;
+    in property <string> lan-address;
+    in property <string> pairing-pin;
+    in property <image> qr-image;
+    in property <bool> server-running;
+    in property <string> connected-device-name;
+    in property <[TrustedDeviceItem]> trusted-devices;
+    in property <string> clipboard-preview;
+
+    callback regenerate-pin();
+    callback copy-address();
+    callback revoke-device(string);
+    callback push-clipboard();
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        // Top status header
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-md;
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Connection & Pairing";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Scan with OneControll on Android or enter the pairing PIN on the same Wi-Fi network.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                StatusPill {
+                    label: root.connected-device-name != "" ? "Connected: \{root.connected-device-name}" :
+                           (root.server-running ? "Waiting for phone" : "Server offline");
+                    active: root.connected-device-name != "";
+                    warning: root.connected-device-name == "" && root.server-running;
+                }
+            }
+        }
+
+        // Main two-column workspace: Pairing + Trusted Devices
+        HorizontalLayout {
+            spacing: Theme.space-lg;
+
+            // Left: Pairing Panel (QR + PIN + LAN Endpoint)
+            SurfacePanel {
+                horizontal-stretch: 1.25;
+                min-width: 380px;
+
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-lg;
+
+                    SectionHeader {
+                        title: "Pair a phone";
+                        subtitle: "Host: \{root.pc-name}";
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-lg;
+                        alignment: start;
+
+                        // Crisp QR Code container (white quiet zone required for scanners)
+                        Rectangle {
+                            width: 144px;
+                            height: 144px;
+                            border-radius: Theme.radius-md;
+                            background: #FFFFFF;
+
+                            Image {
+                                source: root.qr-image;
+                                width: 128px;
+                                height: 128px;
+                                x: 8px;
+                                y: 8px;
+                                image-fit: contain;
+                                image-rendering: pixelated;
+                            }
+                        }
+
+                        // PIN & LAN Endpoint details
+                        VerticalLayout {
+                            spacing: Theme.space-md;
+                            alignment: center;
+                            horizontal-stretch: 1;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "Pairing PIN";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.pairing-pin;
+                                    color: Theme.accent;
+                                    font-size: 24px;
+                                    font-weight: 700;
+                                    font-family: "Consolas";
+                                    letter-spacing: 2px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: "Local Wi-Fi address";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.lan-address;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-sm;
+                                    font-family: "Consolas";
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space-sm;
+                                ActionButton {
+                                    label: "New PIN";
+                                    variant: "secondary";
+                                    clicked => { root.regenerate-pin(); }
+                                }
+                                ActionButton {
+                                    label: "Copy IP";
+                                    variant: "ghost";
+                                    clicked => { root.copy-address(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: Trusted Phones Panel
+            SurfacePanel {
+                horizontal-stretch: 1;
+                min-width: 300px;
+
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-md;
+
+                    SectionHeader {
+                        title: "Trusted phones";
+                        subtitle: "Paired phones reconnect automatically on this Wi-Fi.";
+                    }
+
+                    if root.trusted-devices.length == 0 : EmptyState {
+                        title: "No phones paired yet";
+                        description: "Open OneControll on your Android phone and scan the QR code to pair securely.";
+                    }
+
+                    for device in root.trusted-devices : Rectangle {
+                        height: 58px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: device.connected ? Theme.accent-border : Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconPhone {
+                                        icon-color: device.connected ? Theme.accent : Theme.text-muted;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: device.name;
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-base;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: device.connected ? "Connected now" : "Paired \{device.paired-at}";
+                                        color: device.connected ? Theme.accent : Theme.text-muted;
+                                        font-size: Theme.font-xs;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: "Revoke";
+                                    variant: "danger";
+                                    clicked => { root.revoke-device(device.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clipboard Sync strip
+        SurfacePanel {
+            HorizontalLayout {
+                padding: Theme.space-md;
+                padding-left: Theme.space-lg;
+                padding-right: Theme.space-lg;
+                spacing: Theme.space-md;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    horizontal-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: center;
+                        IconClipboard { icon-color: Theme.text-secondary; }
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Clipboard sync";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.clipboard-preview != "" ? root.clipboard-preview : "Push your current PC clipboard text directly to your connected phone.";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        label: "Send PC Clipboard";
+                        variant: "primary";
+                        clicked => { root.push-clipboard(); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,412 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ActivityItem } from "../models.slint";
+import { SurfacePanel, StatusPill, ActionButton, ToggleRow, SectionHeader, EmptyState } from "../components.slint";
+
+export component RemoteView inherits ScrollView {
+    in-out property <bool> allow-mouse: true;
+    in-out property <bool> allow-keyboard: true;
+    in-out property <bool> allow-clipboard: true;
+
+    in property <bool> screen-share-active: false;
+    in-out property <int> screen-fps: 30;
+    in-out property <int> screen-quality: 65; // 45=Low, 65=Balanced, 85=High
+    in property <string> screen-resolution: "Primary monitor";
+    in property <bool> phone-mic-active: false;
+    in-out property <bool> phone-mic-muted: true;
+    in property <int> phone-mic-level: 0;
+    in property <string> audio-output-device: "Default Speakers";
+    in property <bool> phone-camera-active: false;
+    in property <bool> virtual-cam-active: false;
+    in property <image> phone-camera-frame;
+    in property <string> camera-stream-url: "";
+    in property <[ActivityItem]> recent-activity;
+
+    callback permissions-changed();
+    callback toggle-screen-share();
+    callback set-screen-fps(int);
+    callback set-screen-quality(int);
+    callback toggle-mic-mute(bool);
+    callback cycle-audio-output();
+    callback install-virtual-mic();
+    callback toggle-virtual-cam();
+    callback rotate-camera();
+    callback mirror-camera();
+    callback copy-camera-url();
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        HorizontalLayout {
+            alignment: space-between;
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Remote Input & Screen Share";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Control what paired phones can operate and manage local Wi-Fi screen streaming.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                StatusPill {
+                    label: root.screen-share-active ? "Streaming \{root.screen-fps} FPS" : "Stream idle";
+                    active: root.screen-share-active;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-lg;
+
+            // Input Permissions
+            SurfacePanel {
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-sm;
+
+                    SectionHeader {
+                        title: "Input permissions";
+                        subtitle: "Applies immediately to all connected phones.";
+                    }
+
+                    Rectangle { height: 6px; }
+
+                    ToggleRow {
+                        title: "Mouse control";
+                        description: "Allow cursor movement, left/right clicks, drag, and scrolling.";
+                        checked <=> root.allow-mouse;
+                        toggled(_) => { root.permissions-changed(); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    ToggleRow {
+                        title: "Keyboard input";
+                        description: "Allow typing text, shortcuts, and media keys from phone.";
+                        checked <=> root.allow-keyboard;
+                        toggled(_) => { root.permissions-changed(); }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    ToggleRow {
+                        title: "Clipboard sync";
+                        description: "Allow reading and writing the Windows clipboard over Wi-Fi.";
+                        checked <=> root.allow-clipboard;
+                        toggled(_) => { root.permissions-changed(); }
+                    }
+                }
+            }
+
+            // Screen Share Controls
+            SurfacePanel {
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-md;
+
+                    SectionHeader {
+                        title: "Local Wi-Fi screen share";
+                        subtitle: "Target: \{root.screen-resolution}";
+                    }
+
+                    // FPS selector
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Frame rate";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            ActionButton {
+                                label: "15 FPS";
+                                variant: root.screen-fps == 15 ? "primary" : "secondary";
+                                clicked => { root.set-screen-fps(15); }
+                            }
+                            ActionButton {
+                                label: "30 FPS";
+                                variant: root.screen-fps == 30 ? "primary" : "secondary";
+                                clicked => { root.set-screen-fps(30); }
+                            }
+                            ActionButton {
+                                label: "60 FPS";
+                                variant: root.screen-fps == 60 ? "primary" : "secondary";
+                                clicked => { root.set-screen-fps(60); }
+                            }
+                        }
+                    }
+
+                    // Quality selector
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Image quality";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            ActionButton {
+                                label: "Fast";
+                                variant: root.screen-quality == 45 ? "primary" : "secondary";
+                                clicked => { root.set-screen-quality(45); }
+                            }
+                            ActionButton {
+                                label: "Balanced";
+                                variant: root.screen-quality == 65 ? "primary" : "secondary";
+                                clicked => { root.set-screen-quality(65); }
+                            }
+                            ActionButton {
+                                label: "Sharp";
+                                variant: root.screen-quality == 85 ? "primary" : "secondary";
+                                clicked => { root.set-screen-quality(85); }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 4px; }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            label: root.screen-share-active ? "Stop Screen Share" : "Start Screen Share";
+                            variant: root.screen-share-active ? "danger" : "primary";
+                            clicked => { root.toggle-screen-share(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phone Mic & Camera Bridge
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    SectionHeader {
+                        title: "Phone camera & microphone";
+                        subtitle: "Receive live camera and 48 kHz microphone audio from your phone over Wi-Fi.";
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        VerticalLayout {
+                            alignment: center;
+                            StatusPill {
+                                label: root.phone-camera-active ? "Camera live" : "Camera off";
+                                active: root.phone-camera-active;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            StatusPill {
+                                label: root.phone-mic-active ? "Mic live" : "Mic off";
+                                active: root.phone-mic-active;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-lg;
+
+                    // Live Phone Camera Preview
+                    Rectangle {
+                        width: 240px;
+                        height: 150px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: root.phone-camera-active ? Theme.accent-border : Theme.border-subtle;
+                        clip: true;
+
+                        if root.phone-camera-active : Image {
+                            source: root.phone-camera-frame;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: contain;
+                        }
+
+                        if !root.phone-camera-active : VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            Text {
+                                text: "Start Camera on your phone to preview here";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Mic VU meter + OBS MJPEG URL
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space-md;
+                        alignment: center;
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Phone microphone output";
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 600;
+                                }
+                                ActionButton {
+                                    label: root.phone-mic-muted ? "Unmute PC Output" : "Mute PC Output";
+                                    variant: root.phone-mic-muted ? "danger" : "secondary";
+                                    clicked => {
+                                        root.phone-mic-muted = !root.phone-mic-muted;
+                                        root.toggle-mic-mute(root.phone-mic-muted);
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.bg-canvas;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+
+                                Rectangle {
+                                    width: parent.width * (max(0, min(100, root.phone-mic-level)) / 100.0);
+                                    height: 100%;
+                                    border-radius: 4px;
+                                    background: root.phone-mic-muted ? Theme.text-muted : Theme.accent;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: space-between;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Output device: \{root.audio-output-device}";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    overflow: elide;
+                                }
+                            }
+                            ActionButton {
+                                label: "Switch Output";
+                                variant: "secondary";
+                                clicked => { root.cycle-audio-output(); }
+                            }
+                            ActionButton {
+                                label: "Install Virtual Mic";
+                                variant: "ghost";
+                                clicked => { root.install-virtual-mic(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: start;
+                            ActionButton {
+                                label: root.virtual-cam-active ? "Stop Virtual Webcam" : "Enable Virtual Webcam";
+                                variant: root.virtual-cam-active ? "danger" : "primary";
+                                clicked => { root.toggle-virtual-cam(); }
+                            }
+                            ActionButton {
+                                label: "Rotate 90°";
+                                variant: "secondary";
+                                clicked => { root.rotate-camera(); }
+                            }
+                            ActionButton {
+                                label: "Mirror";
+                                variant: "secondary";
+                                clicked => { root.mirror-camera(); }
+                            }
+                        }
+
+                        Text {
+                            text: root.virtual-cam-active ?
+                                "OneControll Camera is live! Select 'OneControll Camera' directly in Discord, Messenger, or Zoom (no OBS needed)." :
+                                "Click Enable Virtual Webcam to expose your phone directly as 'OneControll Camera' in Discord & Messenger.";
+                            color: root.virtual-cam-active ? Theme.accent : Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live activity log
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Recent remote activity";
+                    subtitle: "Latest connection, input, and stream events.";
+                }
+
+                if root.recent-activity.length == 0 : EmptyState {
+                    title: "No recent activity";
+                    description: "Actions from your paired Android device will appear here in real time.";
+                }
+
+                for item in root.recent-activity : HorizontalLayout {
+                    spacing: Theme.space-md;
+                    height: 26px;
+
+                    Text {
+                        text: item.timestamp;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-family: "Consolas";
+                        width: 68px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: item.category;
+                        color: Theme.accent;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        width: 84px;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: item.message;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

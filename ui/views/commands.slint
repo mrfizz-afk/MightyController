@@ -1,0 +1,180 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { CustomCommandItem } from "../models.slint";
+import { SurfacePanel, ActionButton, ToggleSwitch, SectionHeader, TextField, EmptyState } from "../components.slint";
+
+export component CommandsView inherits ScrollView {
+    in property <[CustomCommandItem]> commands;
+    in-out property <string> new-cmd-name;
+    in-out property <string> new-cmd-shell;
+    in-out property <string> new-cmd-desc;
+
+    callback run-command(string);
+    callback toggle-command(string, bool);
+    callback delete-command(string);
+    callback add-command(string, string, string);
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Custom PC Commands";
+                color: Theme.text-primary;
+                font-size: Theme.font-xl;
+                font-weight: 600;
+            }
+            Text {
+                text: "Only commands enabled in this whitelist can be triggered by your paired phone.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+            }
+        }
+
+        // Inline Add Custom Command form (no modal needed)
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Add custom command";
+                    subtitle: "Create one-tap actions for your phone (e.g. open Spotify, mute audio, run a script).";
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    TextField {
+                        text <=> root.new-cmd-name;
+                        placeholder: "Label (e.g. Launch Steam)";
+                        horizontal-stretch: 1;
+                    }
+
+                    TextField {
+                        text <=> root.new-cmd-shell;
+                        placeholder: "Windows command (e.g. start steam://)";
+                        horizontal-stretch: 2;
+                    }
+
+                    TextField {
+                        text <=> root.new-cmd-desc;
+                        placeholder: "Short note (optional)";
+                        horizontal-stretch: 1;
+                    }
+
+                    ActionButton {
+                        label: "Add";
+                        variant: "primary";
+                        enabled: root.new-cmd-name != "" && root.new-cmd-shell != "";
+                        clicked => {
+                            root.add-command(root.new-cmd-name, root.new-cmd-shell, root.new-cmd-desc);
+                            root.new-cmd-name = "";
+                            root.new-cmd-shell = "";
+                            root.new-cmd-desc = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        // Whitelisted commands list
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Available commands";
+                    subtitle: "Toggle phone access or test any action directly on this PC.";
+                }
+
+                if root.commands.length == 0 : EmptyState {
+                    title: "No commands configured";
+                    description: "Add a custom Windows command above to make it available on your phone.";
+                }
+
+                for cmd in root.commands : Rectangle {
+                    height: 62px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        spacing: Theme.space-md;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: cmd.name;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-base;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                                if cmd.destructive : Text {
+                                    text: "Power action";
+                                    color: Theme.warning;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Text {
+                                text: cmd.description != "" ? "\{cmd.description}  ·  \{cmd.command}" : cmd.command;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                font-family: "Consolas";
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: end;
+
+                            VerticalLayout {
+                                alignment: center;
+                                ToggleSwitch {
+                                    checked: cmd.enabled;
+                                    toggled(val) => { root.toggle-command(cmd.id, val); }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: "Run";
+                                    variant: cmd.destructive ? "danger" : "secondary";
+                                    clicked => { root.run-command(cmd.id); }
+                                }
+                            }
+
+                            if !cmd.builtin : VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    label: "Remove";
+                                    variant: "ghost";
+                                    clicked => { root.delete-command(cmd.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

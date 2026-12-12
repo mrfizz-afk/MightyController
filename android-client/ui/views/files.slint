@@ -1,0 +1,134 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { RemoteFileItem } from "../models.slint";
+import { M3Button, M3TextField, TonalCard, PhoneEmptyState } from "../components.slint";
+
+export component FilesView inherits ScrollView {
+    in property <bool> connected: false;
+    in property <[RemoteFileItem]> remote-files;
+    in-out property <string> quick-note-name;
+    in-out property <string> quick-note-content;
+
+    callback refresh-files();
+    callback download-file(string);
+    callback upload-note(string, string);
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-md;
+        alignment: start;
+
+        // Send quick text file to PC
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "Send to PC";
+                    color: Theme.text-primary;
+                    font-size: Theme.title-md;
+                    font-weight: 600;
+                }
+
+                M3TextField {
+                    text <=> root.quick-note-name;
+                    placeholder: "Filename (e.g. note.txt)";
+                }
+
+                M3TextField {
+                    text <=> root.quick-note-content;
+                    placeholder: "Content or link to save on PC...";
+                }
+
+                M3Button {
+                    label: "Upload to PC Downloads";
+                    variant: "filled";
+                    enabled: root.connected && root.quick-note-name != "" && root.quick-note-content != "";
+                    clicked => {
+                        root.upload-note(root.quick-note-name, root.quick-note-content);
+                        root.quick-note-name = "";
+                        root.quick-note-content = "";
+                    }
+                }
+            }
+        }
+
+        // Files available on PC
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "PC shared folder";
+                            color: Theme.text-primary;
+                            font-size: Theme.title-md;
+                            font-weight: 600;
+                        }
+                    }
+                    M3Button {
+                        label: "Refresh";
+                        variant: "outlined";
+                        height: 40px;
+                        enabled: root.connected;
+                        clicked => { root.refresh-files(); }
+                    }
+                }
+
+                if root.remote-files.length == 0 : PhoneEmptyState {
+                    title: root.connected ? "Shared folder is empty" : "Not connected";
+                    description: root.connected ? "Drop files into Downloads\\OneControll on your PC and tap Refresh." : "Connect to your PC to browse and transfer files.";
+                }
+
+                for file in root.remote-files : Rectangle {
+                    height: 58px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: file.name;
+                                color: Theme.text-primary;
+                                font-size: Theme.body-md;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: file.size-label;
+                                color: Theme.text-muted;
+                                font-size: Theme.label-sm;
+                                font-family: "Consolas";
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            M3Button {
+                                label: "Save";
+                                variant: "tonal";
+                                height: 40px;
+                                clicked => { root.download-file(file.name); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

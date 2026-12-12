@@ -1,0 +1,246 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { DiscoveredPcItem, SavedPcItem } from "../models.slint";
+import { M3Button, M3TextField, TonalCard, PhoneEmptyState } from "../components.slint";
+import { IconWifi } from "../icons.slint";
+
+export component ConnectView inherits ScrollView {
+    in property <bool> scanning: false;
+    in property <[DiscoveredPcItem]> discovered-pcs;
+    in property <[SavedPcItem]> saved-pcs;
+    in-out property <string> host-ip;
+    in-out property <string> host-port;
+    in-out property <string> pairing-pin;
+    in-out property <string> device-name;
+
+    callback scan-wifi();
+    callback select-discovered(string, int);
+    callback pair-and-connect(string, string, string, string);
+    callback connect-saved(string, int, string, string);
+    callback remove-saved(string);
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-md;
+        alignment: start;
+
+        // Discover on Wi-Fi
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: "Find your PC";
+                            color: Theme.text-primary;
+                            font-size: Theme.title-md;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Same local Wi-Fi network";
+                            color: Theme.text-secondary;
+                            font-size: Theme.label-md;
+                        }
+                    }
+
+                    M3Button {
+                        label: root.scanning ? "Scanning..." : "Scan Wi-Fi";
+                        variant: "filled";
+                        enabled: !root.scanning;
+                        clicked => { root.scan-wifi(); }
+                    }
+                }
+
+                if root.discovered-pcs.length == 0 : Text {
+                    text: "Tap Scan Wi-Fi to detect running OneControll Windows hosts automatically, or enter your PC's IP below.";
+                    color: Theme.text-muted;
+                    font-size: Theme.label-md;
+                    wrap: word-wrap;
+                }
+
+                for pc in root.discovered-pcs : Rectangle {
+                    height: 56px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.accent-border;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                IconWifi { icon-color: Theme.accent; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: pc.pc-name;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.body-md;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "\{pc.ip}:\{pc.port}";
+                                    color: Theme.text-muted;
+                                    font-size: Theme.label-sm;
+                                    font-family: "Consolas";
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            M3Button {
+                                label: "Use";
+                                variant: "tonal";
+                                height: 38px;
+                                clicked => { root.select-discovered(pc.ip, pc.port); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Saved PCs for instant reconnect
+        if root.saved-pcs.length > 0 : TonalCard {
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "Saved PCs";
+                    color: Theme.text-primary;
+                    font-size: Theme.title-md;
+                    font-weight: 600;
+                }
+
+                for pc in root.saved-pcs : Rectangle {
+                    height: 60px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: pc.pc-name;
+                                color: Theme.text-primary;
+                                font-size: Theme.body-md;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "\{pc.ip}:\{pc.port}";
+                                color: Theme.text-muted;
+                                font-size: Theme.label-sm;
+                                font-family: "Consolas";
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                M3Button {
+                                    label: "Connect";
+                                    variant: "filled";
+                                    height: 40px;
+                                    clicked => { root.connect-saved(pc.ip, pc.port, pc.token, pc.pc-name); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                M3Button {
+                                    label: "Forget";
+                                    variant: "outlined";
+                                    height: 40px;
+                                    clicked => { root.remove-saved(pc.token); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pair with 6-digit PIN
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-md;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Pair with 6-digit PIN";
+                        color: Theme.text-primary;
+                        font-size: Theme.title-md;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Enter the IP and PIN shown on OneControll PC.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.label-md;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    M3TextField {
+                        text <=> root.host-ip;
+                        placeholder: "PC IP (e.g. 192.168.1.103)";
+                        horizontal-stretch: 2;
+                    }
+                    M3TextField {
+                        text <=> root.host-port;
+                        placeholder: "7878";
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    M3TextField {
+                        text <=> root.pairing-pin;
+                        placeholder: "6-digit PIN";
+                        horizontal-stretch: 1;
+                    }
+                    M3TextField {
+                        text <=> root.device-name;
+                        placeholder: "Phone name";
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                M3Button {
+                    label: "Pair & Connect";
+                    variant: "filled";
+                    enabled: root.host-ip != "" && root.pairing-pin != "";
+                    clicked => {
+                        root.pair-and-connect(root.host-ip, root.host-port, root.pairing-pin, root.device-name);
+                    }
+                }
+            }
+        }
+    }
+}

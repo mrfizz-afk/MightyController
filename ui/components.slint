@@ -1,0 +1,267 @@
+import { Theme } from "theme.slint";
+
+export component SurfacePanel inherits Rectangle {
+    background: Theme.bg-surface;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+}
+
+export component StatusPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> warning: false;
+
+    height: 26px;
+    border-radius: Theme.radius-pill;
+    background: root.active ? Theme.success-bg : (root.warning ? Theme.warning-bg : Theme.bg-elevated);
+    border-width: 1px;
+    border-color: root.active ? #1C4A2F : (root.warning ? #5A3F13 : Theme.border-subtle);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 4px;
+            y: (parent.height - self.height) / 2;
+            background: root.active ? Theme.success : (root.warning ? Theme.warning : Theme.text-muted);
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? #86EFAC : (root.warning ? #FCD34D : Theme.text-secondary);
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> variant: "secondary"; // "primary" | "secondary" | "ghost" | "danger"
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 34px;
+    min-width: 84px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    background: !root.enabled ? Theme.bg-elevated :
+        (root.variant == "primary" ?
+            (ta.pressed ? Theme.accent : (ta.has-hover ? Theme.accent-hover : Theme.accent)) :
+        (root.variant == "danger" ?
+            (ta.pressed ? #4A1C22 : (ta.has-hover ? #3E1A1E : Theme.danger-bg)) :
+        (root.variant == "ghost" ?
+            (ta.pressed ? Theme.bg-active : (ta.has-hover ? Theme.bg-hover : transparent)) :
+            (ta.pressed ? Theme.bg-active : (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated)))));
+
+    border-width: root.variant == "primary" || root.variant == "ghost" ? 0px : 1px;
+    border-color: root.variant == "danger" ? Theme.danger-border : Theme.border-strong;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.variant == "primary" ? Theme.text-on-accent :
+                   (root.variant == "danger" ? Theme.danger : Theme.text-primary);
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.checked ? Theme.accent : Theme.bg-active;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : Theme.border-strong;
+
+    animate background { duration: 160ms; easing: ease-out; }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        y: 3px;
+        x: root.checked ? 21px : 3px;
+        background: root.checked ? Theme.text-on-accent : Theme.text-primary;
+        animate x { duration: 160ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component ToggleRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 58px;
+    border-radius: Theme.radius-sm;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: Theme.space-md;
+        alignment: space-between;
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            Text {
+                text: root.title;
+                color: Theme.text-primary;
+                font-size: Theme.font-base;
+                font-weight: 500;
+            }
+
+            Text {
+                text: root.description;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                checked <=> root.checked;
+                toggled(val) => { root.toggled(val); }
+            }
+        }
+    }
+}
+
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    callback accepted();
+
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-canvas;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-strong;
+
+    animate border-color { duration: 150ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+
+            if root.text == "" : Text {
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+
+            input := TextInput {
+                text <=> root.text;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-muted;
+                selection-foreground-color: Theme.text-primary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                single-line: true;
+                width: 100%;
+                height: 100%;
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}
+
+export component SectionHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+
+    spacing: 3px;
+
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-size: Theme.font-md;
+        font-weight: 600;
+    }
+
+    if root.subtitle != "" : Text {
+        text: root.subtitle;
+        color: Theme.text-secondary;
+        font-size: Theme.font-sm;
+    }
+}
+
+export component EmptyState inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+
+    min-height: 110px;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-canvas;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: Theme.space-lg;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: Theme.font-base;
+            font-weight: 500;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.description;
+            color: Theme.text-muted;
+            font-size: Theme.font-sm;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

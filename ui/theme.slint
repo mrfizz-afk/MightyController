@@ -1,0 +1,55 @@
+export global Theme {
+    // Surface layers (matte graphite for desk & evening living-room use)
+    out property <color> bg-canvas: #0E1116;
+    out property <color> bg-rail: #131720;
+    out property <color> bg-surface: #161B24;
+    out property <color> bg-elevated: #1D2430;
+    out property <color> bg-hover: #232B39;
+    out property <color> bg-active: #2A3446;
+
+    // Hairlines & borders (declare elevation once via crisp 1px borders)
+    out property <color> border-subtle: #232A36;
+    out property <color> border-strong: #333D4F;
+
+    // Ink hierarchy (high contrast >= 4.5:1 on all surfaces)
+    out property <color> text-primary: #F1F5F9;
+    out property <color> text-secondary: #A3B1C6;
+    out property <color> text-muted: #76859B;
+    out property <color> text-on-accent: #071A17;
+
+    // Functional accent (signal teal — reserved for live state & primary actions)
+    out property <color> accent: #2DD4BF;
+    out property <color> accent-hover: #5EEAD4;
+    out property <color> accent-muted: #13302E;
+    out property <color> accent-border: #1F5B54;
+
+    // Semantic state tokens
+    out property <color> success: #22C55E;
+    out property <color> success-bg: #102B1C;
+    out property <color> warning: #F59E0B;
+    out property <color> warning-bg: #2E210C;
+    out property <color> danger: #F87171;
+    out property <color> danger-bg: #311518;
+    out property <color> danger-border: #5C242A;
+
+    // Spacing rhythm
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 14px;
+    out property <length> space-lg: 20px;
+    out property <length> space-xl: 28px;
+
+    // Radii (12px panels, 8px controls, pill badges)
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 10px;
+    out property <length> radius-lg: 12px;
+    out property <length> radius-pill: 999px;
+
+    // Typography scale (1.15-1.2x tight product ratio)
+    out property <length> font-xs: 11px;
+    out property <length> font-sm: 12.5px;
+    out property <length> font-base: 14px;
+    out property <length> font-md: 16px;
+    out property <length> font-lg: 20px;
+    out property <length> font-xl: 26px;
+}

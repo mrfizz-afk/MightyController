@@ -1,0 +1,170 @@
+import { Theme } from "theme.slint";
+
+export component M3Button inherits Rectangle {
+    in property <string> label;
+    in property <string> variant: "tonal"; // "filled" | "tonal" | "outlined" | "danger"
+    in property <bool> enabled: true;
+    callback clicked();
+
+    // Android 48dp minimum touch target
+    height: 48px;
+    min-width: 72px;
+    border-radius: Theme.radius-pill;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    background: !root.enabled ? Theme.bg-surface-high :
+        (root.variant == "filled" ?
+            (ta.pressed ? Theme.accent : (ta.has-hover ? Theme.accent-hover : Theme.accent)) :
+        (root.variant == "danger" ?
+            (ta.pressed ? #4A1C22 : (ta.has-hover ? #3E1A1E : Theme.danger-bg)) :
+        (root.variant == "outlined" ?
+            (ta.pressed ? Theme.bg-active : (ta.has-hover ? Theme.bg-hover : transparent)) :
+            (ta.pressed ? Theme.bg-active : (ta.has-hover ? Theme.bg-hover : Theme.bg-surface-high)))));
+
+    border-width: root.variant == "outlined" || root.variant == "danger" ? 1px : 0px;
+    border-color: root.variant == "danger" ? Theme.danger-border : Theme.border-strong;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: Theme.body-md;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: !root.enabled ? Theme.text-muted :
+                   (root.variant == "filled" ? Theme.text-on-accent :
+                   (root.variant == "danger" ? Theme.danger : Theme.text-primary));
+        }
+    }
+}
+
+export component M3Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 40px;
+    min-width: 56px;
+    border-radius: Theme.radius-sm;
+    background: root.selected ? Theme.accent-container : (ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent-border : Theme.border-subtle;
+
+    animate background { duration: 150ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: Theme.label-md;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.selected ? Theme.accent : Theme.text-secondary;
+        }
+    }
+}
+
+export component M3TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    callback accepted();
+
+    height: 48px;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-canvas;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-strong;
+
+    animate border-color { duration: 150ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+
+            if root.text == "" : Text {
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+
+            input := TextInput {
+                text <=> root.text;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-container;
+                selection-foreground-color: Theme.text-primary;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+                single-line: true;
+                width: 100%;
+                height: 100%;
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}
+
+export component TonalCard inherits Rectangle {
+    background: Theme.bg-surface;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+}
+
+export component PhoneEmptyState inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+
+    min-height: 112px;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-surface;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: Theme.space-lg;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: Theme.body-md;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.description;
+            color: Theme.text-muted;
+            font-size: Theme.label-md;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

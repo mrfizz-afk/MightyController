@@ -1,0 +1,138 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { RemoteCommandItem } from "../models.slint";
+import { M3Button, TonalCard, PhoneEmptyState } from "../components.slint";
+
+export component CommandsView inherits ScrollView {
+    in property <bool> connected: false;
+    in property <[RemoteCommandItem]> commands;
+
+    // Inline two-tap confirmation for destructive power commands
+    property <string> pending-confirm-id: "";
+    property <string> pending-confirm-name: "";
+
+    callback run-command(string);
+    callback refresh-commands();
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-md;
+        alignment: start;
+
+        HorizontalLayout {
+            alignment: space-between;
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "PC Commands";
+                    color: Theme.text-primary;
+                    font-size: Theme.title-lg;
+                    font-weight: 600;
+                }
+            }
+            M3Button {
+                label: "Sync";
+                variant: "outlined";
+                height: 40px;
+                enabled: root.connected;
+                clicked => { root.refresh-commands(); }
+            }
+        }
+
+        // Inline safety confirmation bar for destructive actions
+        if root.pending-confirm-id != "" : Rectangle {
+            border-radius: Theme.radius-md;
+            background: Theme.danger-bg;
+            border-width: 1px;
+            border-color: Theme.danger-border;
+
+            VerticalLayout {
+                padding: Theme.space-md;
+                spacing: Theme.space-sm;
+
+                Text {
+                    text: "Run '\{root.pending-confirm-name}' on your PC?";
+                    color: Theme.text-primary;
+                    font-size: Theme.body-md;
+                    font-weight: 600;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    M3Button {
+                        label: "Cancel";
+                        variant: "outlined";
+                        horizontal-stretch: 1;
+                        clicked => {
+                            root.pending-confirm-id = "";
+                            root.pending-confirm-name = "";
+                        }
+                    }
+                    M3Button {
+                        label: "Confirm";
+                        variant: "danger";
+                        horizontal-stretch: 1;
+                        clicked => {
+                            root.run-command(root.pending-confirm-id);
+                            root.pending-confirm-id = "";
+                            root.pending-confirm-name = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.commands.length == 0 : PhoneEmptyState {
+            title: root.connected ? "No commands enabled" : "Not connected";
+            description: root.connected ? "Enable commands in OneControll on your Windows PC and tap Sync." : "Connect to your PC to run Lock, Sleep, Shutdown, and custom commands.";
+        }
+
+        for cmd in root.commands : TonalCard {
+            height: 68px;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: Theme.space-sm;
+                alignment: space-between;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: cmd.name;
+                        color: Theme.text-primary;
+                        font-size: Theme.body-md;
+                        font-weight: 600;
+                    }
+                    if cmd.description != "" : Text {
+                        text: cmd.description;
+                        color: Theme.text-muted;
+                        font-size: Theme.label-sm;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    M3Button {
+                        label: "Run";
+                        variant: cmd.destructive ? "danger" : "tonal";
+                        height: 44px;
+                        enabled: root.connected;
+                        clicked => {
+                            if (cmd.destructive) {
+                                root.pending-confirm-id = cmd.id;
+                                root.pending-confirm-name = cmd.name;
+                            } else {
+                                root.run-command(cmd.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,185 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { FileTransferItem } from "../models.slint";
+import { SurfacePanel, ActionButton, SectionHeader, EmptyState } from "../components.slint";
+import { IconFolder } from "../icons.slint";
+
+export component FilesView inherits ScrollView {
+    in property <string> download-dir;
+    in property <[FileTransferItem]> transfers;
+
+    callback open-download-folder();
+    callback clear-transfer-history();
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        HorizontalLayout {
+            alignment: space-between;
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Local File Share";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Transfer files directly between your phone and PC over local Wi-Fi.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        label: "Open Folder";
+                        variant: "primary";
+                        clicked => { root.open-download-folder(); }
+                    }
+                }
+
+                if root.transfers.length > 0 : VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        label: "Clear History";
+                        variant: "ghost";
+                        clicked => { root.clear-transfer-history(); }
+                    }
+                }
+            }
+        }
+
+        // Destination folder bar
+        SurfacePanel {
+            HorizontalLayout {
+                padding: Theme.space-md;
+                padding-left: Theme.space-lg;
+                padding-right: Theme.space-lg;
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: center;
+                    IconFolder { icon-color: Theme.accent; }
+                }
+
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Shared directory";
+                        color: Theme.text-muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.download-dir;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        font-family: "Consolas";
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        // Transfers list
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Transfers";
+                    subtitle: "Files uploaded from your phone are saved to the shared directory above.";
+                }
+
+                if root.transfers.length == 0 : EmptyState {
+                    title: "No transfers yet";
+                    description: "Send any file from your Android device over Wi-Fi, or place files in the shared folder to download them on your phone.";
+                }
+
+                for file in root.transfers : Rectangle {
+                    height: 60px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 6px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: Theme.space-md;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: file.direction == "incoming" ? "IN" : "OUT";
+                                    color: file.direction == "incoming" ? Theme.accent : Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 700;
+                                    font-family: "Consolas";
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: file.filename;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-sm;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: file.size-label;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    font-family: "Consolas";
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: file.status;
+                                    color: file.status == "Completed" ? Theme.success :
+                                           (file.status == "Failed" ? Theme.danger : Theme.accent);
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Progress bar
+                        Rectangle {
+                            height: 4px;
+                            border-radius: 2px;
+                            background: Theme.bg-elevated;
+
+                            Rectangle {
+                                width: parent.width * max(0.0, min(1.0, file.progress));
+                                height: 100%;
+                                border-radius: 2px;
+                                background: file.status == "Failed" ? Theme.danger : Theme.accent;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
