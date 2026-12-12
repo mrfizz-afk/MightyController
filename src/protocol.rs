@@ -39,6 +39,11 @@ pub enum ClientMessage {
     KeyText { text: String },
     KeyPress { key: String },
     RunCommand { command_id: String },
+    AddCommand { name: String, command: String, description: String },
+    DeleteCommand { command_id: String },
+    SetVolume { level: u8 },
+    RequestVolume,
+    SetupVirtualDisplay,
     SetClipboard { text: String },
     RequestClipboard,
     RequestCommands,
@@ -63,6 +68,7 @@ pub enum ServerMessage {
     Clipboard { text: String },
     Commands { commands: Vec<PublicCommand> },
     CommandResult { command_id: String, ok: bool, message: String },
+    Volume { level: u8, muted: bool },
     SystemStats(SystemStatsPayload),
     Error { message: String },
 }
@@ -104,6 +110,7 @@ pub struct PublicCommand {
     pub name: String,
     pub description: String,
     pub destructive: bool,
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

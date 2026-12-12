@@ -1,5 +1,6 @@
+use crate::audio_vol;
 use crate::commands;
-use crate::config::{AppConfig, TrustedDevice};
+use crate::config::{AppConfig, SavedCommand, TrustedDevice};
 use crate::input::{self, InputController};
 use crate::media::MediaReceiver;
 use crate::pairing;
@@ -490,9 +491,109 @@ fn handle_client_message(
                     name: c.name.clone(),
                     description: c.description.clone(),
                     destructive: c.destructive,
+                    builtin: c.builtin,
                 })
                 .collect();
             Some(ServerMessage::Commands { commands: cmds })
+        }
+        ClientMessage::AddCommand {
+            name,
+            command,
+            description,
+        } => {
+            let clean_name = name.trim().to_string();
+            let clean_cmd = command.trim().to_string();
+            if clean_name.is_empty() || clean_cmd.is_empty() {
+                return Some(ServerMessage::Error {
+                    message: "Command name and shell text are required".into(),
+                });
+            }
+            {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.commands.push(SavedCommand {
+                    id: format!("custom-{}", pairing::generate_token(8)),
+                    name: clean_name.clone(),
+                    command: clean_cmd,
+                    description: description.trim().to_string(),
+                    builtin: false,
+                    destructive: false,
+                    enabled: true,
+                });
+                let _ = cfg.save();
+            }
+            state.log_activity("Command", format!("Phone added custom command '{}'", clean_name));
+            let cmds: Vec<PublicCommand> = state
+                .config
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| PublicCommand {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                    destructive: c.destructive,
+                    builtin: c.builtin,
+                })
+                .collect();
+            Some(ServerMessage::Commands { commands: cmds })
+        }
+        ClientMessage::DeleteCommand { command_id } => {
+            {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.commands
+                    .retain(|c| c.builtin || c.id != command_id);
+                let _ = cfg.save();
+            }
+            state.log_activity("Command", "Phone removed custom command");
+            let cmds: Vec<PublicCommand> = state
+                .config
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| PublicCommand {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                    destructive: c.destructive,
+                    builtin: c.builtin,
+                })
+                .collect();
+            Some(ServerMessage::Commands { commands: cmds })
+        }
+        ClientMessage::SetVolume { level } => {
+            let (vol, muted) = audio_vol::set_master_volume(level).unwrap_or((level, false));
+            Some(ServerMessage::Volume { level: vol, muted })
+        }
+        ClientMessage::RequestVolume => {
+            let (vol, muted) = audio_vol::get_master_volume();
+            Some(ServerMessage::Volume { level: vol, muted })
+        }
+        ClientMessage::SetupVirtualDisplay => {
+            let _ = std::process::Command::new("DisplaySwitch.exe")
+                .arg("/extend")
+                .spawn();
+            let count = ScreenStreamer::monitor_count();
+            if count >= 2 {
+                Some(ServerMessage::CommandResult {
+                    command_id: "display".into(),
+                    ok: true,
+                    message: format!("Extended desktop active ({} displays detected).", count),
+                })
+            } else {
+                // Open Windows Display Settings / Virtual Display info
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "ms-settings:display"])
+                    .spawn();
+                Some(ServerMessage::CommandResult {
+                    command_id: "display".into(),
+                    ok: false,
+                    message: "Only 1 monitor found. Install Virtual Display Driver (IddSampleDriver / VDD) on PC for a software 2nd monitor.".into(),
+                })
+            }
         }
         ClientMessage::RunCommand { command_id } => {
             let cmd = state
