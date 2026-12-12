@@ -241,7 +241,9 @@ void OneControllStream::CloseSharedMemory() {
 void OneControllStream::FillFrame(BYTE* dst) {
     if (!m_pShm) OpenSharedMemory();
     if (m_pShm && m_pShm->active == 1 && m_pShm->width == kCamWidth && m_pShm->height == kCamHeight) {
-        LONG idx = InterlockedCompareExchange(const_cast<LONG*>(&m_pShm->front_idx), 0, 0);
+        // Aligned 32-bit volatile read on x64 is atomic and safe on PAGE_READONLY shared memory
+        LONG idx = m_pShm->front_idx;
+        MemoryBarrier();
         idx = (idx == 1) ? 1 : 0;
         std::memcpy(dst, m_pShm->nv12[idx], kNv12Size);
         return;
