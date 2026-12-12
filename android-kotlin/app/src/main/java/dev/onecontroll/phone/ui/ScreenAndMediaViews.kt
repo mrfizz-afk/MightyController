@@ -234,23 +234,58 @@ fun ScreenScreen(client: OneControllClient) {
                             translationY = panOffset.y,
                         )
                 )
+                // Floating Zoom Reset badge in top-right when zoomed in
+                if (zoomScale > 1.05f) {
+                    Surface(
+                        onClick = { resetZoom() },
+                        shape = CircleShape,
+                        color = OneColors.Bar.copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, OneColors.AccentBorder),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                    ) {
+                        Text(
+                            text = "${String.format("%.1f", zoomScale)}×  Reset",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OneColors.Accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(24.dp)
+                ) {
                     Text(
-                        if (!connected) "Connect to a PC first" else if (streaming) "Waiting for frame..." else if (monitorIndex == 1) "2nd Monitor ready" else "Screen share paused",
+                        if (!connected) "Connect to a PC first"
+                        else if (streaming) "Waiting for frame..."
+                        else if (monitorIndex == 1) "Desktop 2 (2nd Monitor)"
+                        else "Desktop 1 (Primary)",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = OneColors.TextPrimary
                     )
-                    Spacer(Modifier.height(4.dp))
                     Text(
                         if (monitorIndex == 1 && monitorCount < 2)
-                            "Windows reports 1 display. Extend display in Windows Settings (or add a Virtual Display Driver) to extend onto your phone, then your mouse travels right onto this screen."
+                            "Windows currently reports 1 display. Tap below to extend displays (or install Virtual Display Driver on PC) so Desktop 2 runs completely separate apps from Desktop 1."
+                        else if (monitorIndex == 1)
+                            "Desktop 2 detected ($monitorCount displays). Tap Start to stream your separate 2nd desktop — move your PC mouse across the edge right onto your phone!"
                         else
-                            "Pinch to zoom up to 4×. Cursor Mode glides the Windows mouse precisely; Touch Mode taps exact pixels.",
+                            "Pinch to zoom up to 4×. Cursor Mode glides the Windows mouse accurately; Touch Mode taps exact pixels.",
                         fontSize = 12.5.sp,
                         color = OneColors.TextMuted
                     )
+                    if (connected && monitorIndex == 1 && monitorCount < 2) {
+                        OutlinedButton(
+                            onClick = { client.setupVirtualDisplay() },
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, OneColors.AccentBorder)
+                        ) {
+                            Text("Extend / Setup Desktop 2 on PC", fontSize = 12.5.sp, color = OneColors.Accent)
+                        }
+                    }
                 }
             }
         }
@@ -322,7 +357,7 @@ fun ScreenScreen(client: OneControllClient) {
             }
         }
 
-        // Display Mode (Mirror vs 2nd Monitor) + Cursor/Touch + Zoom Reset + Quality chips
+        // Clean /impeccable single-row Display & Mode strip
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             FilterChip(
                 selected = monitorIndex == 0,
@@ -330,7 +365,7 @@ fun ScreenScreen(client: OneControllClient) {
                     monitorIndex = 0
                     if (streaming) client.setScreenShare(true, targetFps, 52, maxWidth, 0)
                 },
-                label = { Text("Mirror", fontSize = 11.5.sp) },
+                label = { Text("Desktop 1", fontSize = 11.5.sp) },
             )
             FilterChip(
                 selected = monitorIndex == 1,
@@ -338,29 +373,21 @@ fun ScreenScreen(client: OneControllClient) {
                     monitorIndex = 1
                     if (streaming) client.setScreenShare(true, targetFps, 52, maxWidth, 1)
                 },
-                label = { Text("2nd Mon", fontSize = 11.5.sp) },
+                label = { Text("Desktop 2", fontSize = 11.5.sp) },
             )
             FilterChip(
                 selected = trackpadMode,
                 onClick = { trackpadMode = !trackpadMode },
                 label = { Text(if (trackpadMode) "Cursor" else "Touch", fontSize = 11.5.sp) },
             )
-            if (zoomScale > 1.05f) {
-                FilterChip(
-                    selected = true,
-                    onClick = { resetZoom() },
-                    label = { Text("${String.format("%.1f", zoomScale)}× ↺", fontSize = 11.5.sp) },
-                )
-            } else {
-                FilterChip(
-                    selected = maxWidth == 1280,
-                    onClick = {
-                        maxWidth = if (maxWidth == 960) 1280 else 960
-                        if (streaming) client.setScreenShare(true, targetFps, if (maxWidth == 960) 48 else 58, maxWidth, monitorIndex)
-                    },
-                    label = { Text(if (maxWidth == 960) "Fast" else "720p", fontSize = 11.5.sp) },
-                )
-            }
+            FilterChip(
+                selected = maxWidth == 1280,
+                onClick = {
+                    maxWidth = if (maxWidth == 960) 1280 else 960
+                    if (streaming) client.setScreenShare(true, targetFps, if (maxWidth == 960) 48 else 58, maxWidth, monitorIndex)
+                },
+                label = { Text(if (maxWidth == 960) "Fast" else "720p", fontSize = 11.5.sp) },
+            )
         }
     }
 }

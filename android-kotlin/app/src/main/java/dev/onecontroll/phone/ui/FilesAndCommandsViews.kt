@@ -8,6 +8,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -145,6 +148,10 @@ fun CommandsScreen(client: OneControllClient) {
     val connected by client.connected.collectAsState()
     val commands by client.commands.collectAsState()
     var pendingConfirm by remember { mutableStateOf<RemoteCommand?>(null) }
+    var showAddForm by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newCmd by remember { mutableStateOf("") }
+    var newDesc by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -159,11 +166,76 @@ fun CommandsScreen(client: OneControllClient) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("PC Commands", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-            OutlinedButton(
-                onClick = { client.requestCommands() },
-                enabled = connected,
-                modifier = Modifier.height(40.dp)
-            ) { Text("Sync") }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = { client.requestCommands() },
+                    enabled = connected,
+                    modifier = Modifier.height(40.dp)
+                ) { Text("Sync") }
+                Button(
+                    onClick = { showAddForm = !showAddForm },
+                    enabled = connected,
+                    shape = CircleShape,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (showAddForm) "Close" else "Custom", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Inline Add Custom Command form + 1-tap Presets
+        if (showAddForm) {
+            TonalCard {
+                Text("Create Custom PC Command", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text("Tap a preset or enter any Windows command:", fontSize = 12.sp, color = OneColors.TextSecondary)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(selected = false, onClick = { newName = "Open Chrome"; newCmd = "start chrome"; newDesc = "Launch Google Chrome" }, label = { Text("Chrome", fontSize = 11.5.sp) })
+                    FilterChip(selected = false, onClick = { newName = "Task Manager"; newCmd = "taskmgr"; newDesc = "Open Task Manager" }, label = { Text("TaskMgr", fontSize = 11.5.sp) })
+                    FilterChip(selected = false, onClick = { newName = "Sleep 30m"; newCmd = "shutdown /s /t 1800"; newDesc = "Shut down in 30 min" }, label = { Text("Timer 30m", fontSize = 11.5.sp) })
+                }
+
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Label (e.g. Launch Steam)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newCmd,
+                    onValueChange = { newCmd = it },
+                    label = { Text("Windows command (e.g. start steam://)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newDesc,
+                    onValueChange = { newDesc = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        client.addCommand(newName.trim(), newCmd.trim(), newDesc.trim())
+                        newName = ""
+                        newCmd = ""
+                        newDesc = ""
+                        showAddForm = false
+                    },
+                    enabled = connected && newName.isNotBlank() && newCmd.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                ) {
+                    Text("Save Custom Command", fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
 
         // Inline two-tap safety confirmation for destructive power commands
@@ -197,7 +269,7 @@ fun CommandsScreen(client: OneControllClient) {
         if (commands.isEmpty()) {
             TonalCard {
                 Text(
-                    if (connected) "Enable commands in OneControll on your Windows PC and tap Sync." else "Connect to your PC to run Lock, Sleep, Shutdown, and custom commands.",
+                    if (connected) "Tap + Custom above or enable commands on your Windows PC and tap Sync." else "Connect to your PC to run Lock, Sleep, Shutdown, and custom commands.",
                     fontSize = 13.sp,
                     color = OneColors.TextMuted
                 )
@@ -210,23 +282,30 @@ fun CommandsScreen(client: OneControllClient) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(cmd.name, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                             if (cmd.description.isNotBlank()) {
                                 Text(cmd.description, fontSize = 12.sp, color = OneColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        Button(
-                            onClick = {
-                                if (cmd.destructive) pendingConfirm = cmd else client.runCommand(cmd.id)
-                            },
-                            enabled = connected,
-                            modifier = Modifier.height(44.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (cmd.destructive) OneColors.DangerBg else OneColors.SurfaceHigh,
-                                contentColor = if (cmd.destructive) OneColors.Danger else OneColors.TextPrimary
-                            )
-                        ) { Text("Run", fontWeight = FontWeight.SemiBold) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (!cmd.builtin) {
+                                IconButton(onClick = { client.deleteCommand(cmd.id) }, enabled = connected) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = OneColors.TextMuted)
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    if (cmd.destructive) pendingConfirm = cmd else client.runCommand(cmd.id)
+                                },
+                                enabled = connected,
+                                modifier = Modifier.height(44.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (cmd.destructive) OneColors.DangerBg else OneColors.SurfaceHigh,
+                                    contentColor = if (cmd.destructive) OneColors.Danger else OneColors.TextPrimary
+                                )
+                            ) { Text("Run", fontWeight = FontWeight.SemiBold) }
+                        }
                     }
                 }
             }

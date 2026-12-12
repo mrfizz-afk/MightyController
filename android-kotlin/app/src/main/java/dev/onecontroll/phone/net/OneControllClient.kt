@@ -47,7 +47,13 @@ const val BIN_MIC_PCM16: Byte = 0x03
 
 data class DiscoveredPc(val pcName: String, val ip: String, val port: Int)
 data class SavedPc(val pcName: String, val ip: String, val port: Int, val token: String)
-data class RemoteCommand(val id: String, val name: String, val description: String, val destructive: Boolean)
+data class RemoteCommand(
+    val id: String,
+    val name: String,
+    val description: String,
+    val destructive: Boolean,
+    val builtin: Boolean = true,
+)
 data class RemoteFile(val name: String, val sizeBytes: Long)
 data class TransferProgress(val filename: String, val direction: String, val progress: Float, val active: Boolean)
 data class DiskStatItem(
@@ -131,6 +137,12 @@ class OneControllClient(private val context: Context) {
 
     private val _systemStats = MutableStateFlow(SystemStats())
     val systemStats = _systemStats.asStateFlow()
+
+    private val _volumeLevel = MutableStateFlow(50)
+    val volumeLevel = _volumeLevel.asStateFlow()
+
+    private val _volumeMuted = MutableStateFlow(false)
+    val volumeMuted = _volumeMuted.asStateFlow()
 
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toasts = _toasts.asSharedFlow()
@@ -272,6 +284,7 @@ class OneControllClient(private val context: Context) {
                 _pcName.value = fallbackName
                 _toasts.tryEmit("Connected to $fallbackName")
                 sendJson(JSONObject().put("type", "request_commands"))
+                sendJson(JSONObject().put("type", "request_volume"))
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -294,6 +307,7 @@ class OneControllClient(private val context: Context) {
                                         name = c.getString("name"),
                                         description = c.optString("description", ""),
                                         destructive = c.optBoolean("destructive", false),
+                                        builtin = c.optBoolean("builtin", true),
                                     )
                                 )
                             }
@@ -301,6 +315,10 @@ class OneControllClient(private val context: Context) {
                         }
                         "command_result" -> {
                             _toasts.tryEmit(json.optString("message", "Command executed"))
+                        }
+                        "volume" -> {
+                            _volumeLevel.value = json.optInt("level", 50).coerceIn(0, 100)
+                            _volumeMuted.value = json.optBoolean("muted", false)
                         }
                         "clipboard" -> {
                             val clip = json.optString("text", "")
@@ -448,7 +466,22 @@ class OneControllClient(private val context: Context) {
     fun sendText(text: String) = sendJson(JSONObject().put("type", "key_text").put("text", text))
     fun pressKey(key: String) = sendJson(JSONObject().put("type", "key_press").put("key", key))
     fun runCommand(id: String) = sendJson(JSONObject().put("type", "run_command").put("command_id", id))
+    fun addCommand(name: String, command: String, description: String = "") = sendJson(
+        JSONObject()
+            .put("type", "add_command")
+            .put("name", name)
+            .put("command", command)
+            .put("description", description)
+    )
+    fun deleteCommand(id: String) = sendJson(JSONObject().put("type", "delete_command").put("command_id", id))
     fun requestCommands() = sendJson(JSONObject().put("type", "request_commands"))
+    fun setVolume(level: Int) {
+        val clamped = level.coerceIn(0, 100)
+        _volumeLevel.value = clamped
+        sendJson(JSONObject().put("type", "set_volume").put("level", clamped))
+    }
+    fun requestVolume() = sendJson(JSONObject().put("type", "request_volume"))
+    fun setupVirtualDisplay() = sendJson(JSONObject().put("type", "setup_virtual_display"))
     fun requestClipboard() = sendJson(JSONObject().put("type", "request_clipboard"))
     fun pushClipboard(text: String) = sendJson(JSONObject().put("type", "set_clipboard").put("text", text))
 

@@ -453,7 +453,10 @@ fun ConnectScreen(client: OneControllClient) {
 fun TouchpadScreen(client: OneControllClient) {
     val context = LocalContext.current
     val connected by client.connected.collectAsState()
+    val volumeLevel by client.volumeLevel.collectAsState()
+    val volumeMuted by client.volumeMuted.collectAsState()
     var keyboardText by remember { mutableStateOf("") }
+    var sliderPos by remember(volumeLevel) { mutableFloatStateOf(volumeLevel.toFloat()) }
 
     Column(
         modifier = Modifier
@@ -461,18 +464,20 @@ fun TouchpadScreen(client: OneControllClient) {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Ultra-low-latency multi-touch gesture trackpad (1-finger move/tap, 2-finger scroll)
+        // Precision multi-touch gesture trackpad (/impeccable tactile layout)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(OneColors.Surface)
-                .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(16.dp))
+                .border(1.dp, if (connected) OneColors.BorderStrong else OneColors.BorderSubtle, RoundedCornerShape(18.dp))
                 .pointerInput(connected) {
                     if (!connected) return@pointerInput
+                    var lastTapMs = 0L
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        val downTime = System.currentTimeMillis()
                         var totalMoved = 0f
                         var prevX = down.position.x
                         var prevY = down.position.y
@@ -482,8 +487,17 @@ fun TouchpadScreen(client: OneControllClient) {
                             val event = awaitPointerEvent()
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) {
+                                val elapsed = System.currentTimeMillis() - downTime
                                 if (!wasTwoFinger && totalMoved < 14f) {
-                                    client.mouseClick("left", false)
+                                    if (elapsed > 450) {
+                                        client.mouseClick("right", false)
+                                    } else if (System.currentTimeMillis() - lastTapMs < 280) {
+                                        client.mouseClick("left", true)
+                                        lastTapMs = 0L
+                                    } else {
+                                        client.mouseClick("left", false)
+                                        lastTapMs = System.currentTimeMillis()
+                                    }
                                 }
                                 break
                             }
@@ -503,8 +517,10 @@ fun TouchpadScreen(client: OneControllClient) {
                                 prevX = p.position.x
                                 prevY = p.position.y
                                 totalMoved += abs(dx) + abs(dy)
-                                if (abs(dx) >= 0.8f || abs(dy) >= 0.8f) {
-                                    client.mouseMove((dx * 1.65f).roundToInt(), (dy * 1.65f).roundToInt())
+                                if (abs(dx) >= 0.7f || abs(dy) >= 0.7f) {
+                                    val speed = abs(dx) + abs(dy)
+                                    val mult = if (speed < 4f) 1.0f else if (speed < 14f) 1.55f else 2.2f
+                                    client.mouseMove((dx * mult).roundToInt(), (dy * mult).roundToInt())
                                 }
                                 p.consume()
                             }
@@ -513,48 +529,54 @@ fun TouchpadScreen(client: OneControllClient) {
                 },
             contentAlignment = Alignment.Center
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     if (connected) "Touchpad" else "Not connected",
-                    fontSize = 16.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = OneColors.TextMuted
+                    color = if (connected) OneColors.TextSecondary else OneColors.TextMuted
                 )
                 Text(
-                    if (connected) "1-finger move/tap · 2-finger scroll" else "Tap Pair PC above to connect",
-                    fontSize = 12.sp,
+                    if (connected) "Move · Tap click · Hold right-click · 2-finger scroll" else "Tap Pair PC above to connect",
+                    fontSize = 11.5.sp,
                     color = OneColors.TextMuted
                 )
             }
         }
 
-        // Thumb mouse buttons
+        // Tactile Mouse Click Bar (48dp touch targets)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             FilledTonalButton(
                 onClick = { client.mouseClick("left", false) },
                 enabled = connected,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(2f).height(48.dp)
-            ) { Text("Left Click") }
+            ) { Text("Left Click", fontWeight = FontWeight.SemiBold) }
             OutlinedButton(
                 onClick = { client.mouseClick("middle", false) },
                 enabled = connected,
-                modifier = Modifier.weight(1f).height(48.dp)
-            ) { Text("Mid") }
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(0.95f).height(48.dp),
+                contentPadding = PaddingValues(0.dp)
+            ) { Text("Mid", fontSize = 13.sp) }
             FilledTonalButton(
                 onClick = { client.mouseClick("right", false) },
                 enabled = connected,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(1.3f).height(48.dp)
-            ) { Text("Right") }
+            ) { Text("Right", fontWeight = FontWeight.SemiBold) }
         }
 
-        // Keyboard & Media card
+        // Unified Keyboard, Shortcuts Dropdown & Media/Volume Deck
         TonalCard {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Row 1: Type text + Send + Quick Clipboard icons
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = keyboardText,
                     onValueChange = { keyboardText = it },
-                    placeholder = { Text("Type text to PC...") },
+                    placeholder = { Text("Type text to PC...", fontSize = 13.5.sp) },
                     singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = {
                         if (keyboardText.isNotEmpty()) {
@@ -570,24 +592,118 @@ fun TouchpadScreen(client: OneControllClient) {
                         keyboardText = ""
                     },
                     enabled = connected && keyboardText.isNotEmpty(),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.height(52.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
-                ) { Text("Send") }
+                ) { Text("Send", fontWeight = FontWeight.SemiBold) }
             }
 
-            // Clean Keyboard Shortcuts Dropdown below Type text (replaces cluttered multi-row chips)
+            // Row 2: Keyboard Shortcuts Dropdown (40+ shortcuts)
             KeyboardShortcutsDropdown(client = client, connected = connected)
 
-            // Compact 1-row essentials + clipboard
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                QuickKeyChip("Enter", connected, Modifier.weight(1f)) { client.pressKey("enter") }
-                QuickKeyChip("Back", connected, Modifier.weight(1f)) { client.pressKey("backspace") }
-                QuickKeyChip("Play/Pause", connected, Modifier.weight(1.3f)) { client.pressKey("media_play_pause") }
-                QuickKeyChip("Pull Clip", connected, Modifier.weight(1.1f)) { client.requestClipboard() }
-                QuickKeyChip("Push Clip", connected, Modifier.weight(1.1f)) {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                    if (text.isNotEmpty()) client.pushClipboard(text)
+            // Row 3: Media Transport (Prev, Play/Pause, Next, Mute) + Master Volume Slider
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Canvas,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { client.pressKey("media_prev") },
+                                enabled = connected,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(Icons.Outlined.SkipPrevious, contentDescription = "Previous", tint = OneColors.TextPrimary)
+                            }
+                            FilledTonalIconButton(
+                                onClick = { client.pressKey("media_play_pause") },
+                                enabled = connected,
+                                modifier = Modifier.size(42.dp),
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = OneColors.AccentContainer,
+                                    contentColor = OneColors.Accent
+                                )
+                            ) {
+                                Icon(Icons.Outlined.PlayArrow, contentDescription = "Play / Pause")
+                            }
+                            IconButton(
+                                onClick = { client.pressKey("media_next") },
+                                enabled = connected,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextPrimary)
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { client.requestClipboard() },
+                                enabled = connected,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Outlined.ContentPaste, contentDescription = "Pull PC Clipboard", tint = OneColors.TextSecondary, modifier = Modifier.size(19.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                    if (text.isNotEmpty()) client.pushClipboard(text)
+                                },
+                                enabled = connected,
+                                modifier = Modifier.size(38.dp)
+                            ) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = "Push Phone Clipboard", tint = OneColors.TextSecondary, modifier = Modifier.size(19.dp))
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButton(
+                            onClick = { client.pressKey("volume_mute") },
+                            enabled = connected,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                if (volumeMuted || sliderPos <= 0f) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+                                contentDescription = "Mute",
+                                tint = if (volumeMuted) OneColors.Danger else OneColors.Accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Slider(
+                            value = sliderPos,
+                            onValueChange = { v ->
+                                sliderPos = v
+                                client.setVolume(v.roundToInt())
+                            },
+                            valueRange = 0f..100f,
+                            enabled = connected,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${sliderPos.roundToInt()}%",
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OneColors.TextSecondary,
+                            modifier = Modifier.width(36.dp)
+                        )
+                    }
                 }
             }
         }

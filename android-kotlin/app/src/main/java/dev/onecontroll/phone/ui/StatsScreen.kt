@@ -98,11 +98,11 @@ fun StatsScreen(
         }
     }
 
-    // Portrait Dock Mode: lock portrait, keep screen awake, hide system bars
+    // Horizontal Landscape Dock Mode: lock landscape, keep screen awake, hide system bars
     DisposableEffect(fullscreen) {
         val activity = context as? Activity
         if (fullscreen && activity != null) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -119,7 +119,7 @@ fun StatsScreen(
     }
 
     if (fullscreen) {
-        PortraitDockView(
+        LandscapeDockView(
             stats = stats,
             activeDisk = activeDisk,
             connected = connected,
@@ -427,13 +427,12 @@ private fun TempBadge(label: String, tempC: Float?, modifier: Modifier = Modifie
 private data class PieMetric(val label: String, val percent: Float, val sublabel: String)
 
 /**
- * Dedicated Portrait Desk Dock:
- * - Hero Row: Large CPU & GPU Donut/Pie Charts
- * - Secondary Row: Compact RAM, VRAM & Selected Disk Donut/Pie Charts
- * - Live Network Download/Upload Throughput + Temperatures Strip
+ * Dedicated Horizontal (Landscape) Telemetry Dock:
+ * - Top compact telemetry strip: Live status + CPU/GPU Temps + Live Download/Upload + Exit
+ * - Main horizontal row: All enabled Donut/Pie Charts (CPU, GPU, RAM, VRAM, Disk) side-by-side!
  */
 @Composable
-private fun PortraitDockView(
+private fun LandscapeDockView(
     stats: SystemStats,
     activeDisk: DiskStatItem?,
     connected: Boolean,
@@ -446,11 +445,9 @@ private fun PortraitDockView(
     showNet: Boolean,
     onExitFullscreen: () -> Unit,
 ) {
-    val heroMetrics = buildList {
+    val allPies = buildList {
         if (showCpu) add(PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
         if (showGpu) add(PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-    }
-    val secondaryMetrics = buildList {
         if (showRam) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
         if (showVram) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M"))
         if (showDisk) {
@@ -466,10 +463,10 @@ private fun PortraitDockView(
         modifier = Modifier
             .fillMaxSize()
             .background(OneColors.Canvas)
-            .padding(horizontal = 16.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Minimal Dock Header
+        // Sleek horizontal top bar: brand + live temps + live network speeds + Exit
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -482,12 +479,34 @@ private fun PortraitDockView(
                         .clip(CircleShape)
                         .background(if (connected) OneColors.Success else OneColors.Warning)
                 )
-                Text("OneControll Dock", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
+                Text("OneControll Dock", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
             }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (showTemp) {
+                    Text(
+                        text = "CPU ${stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "—"}  ·  GPU ${stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "—"}",
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextSecondary
+                    )
+                }
+                if (showNet) {
+                    Text(
+                        text = "↓ ${formatSpeed(stats.netDownKbps)}   ↑ ${formatSpeed(stats.netUpKbps)}",
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.Accent
+                    )
+                }
+            }
+
             FilledTonalButton(
                 onClick = onExitFullscreen,
                 shape = CircleShape,
-                modifier = Modifier.height(36.dp),
+                modifier = Modifier.height(34.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp)
             ) {
                 Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -496,52 +515,25 @@ private fun PortraitDockView(
             }
         }
 
-        // Hero Row: Large CPU & GPU Pie Charts
-        if (heroMetrics.isNotEmpty()) {
+        // Main Horizontal Row of Donut/Pie Charts filling the widescreen dock!
+        if (allPies.isNotEmpty()) {
+            val ringSize = if (allPies.size <= 3) 128.dp else if (allPies.size == 4) 108.dp else 94.dp
+            val strokeW = if (allPies.size <= 3) 14.dp else 11.dp
+            val fontSz = if (allPies.size <= 3) 24 else 19
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth()
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().weight(1f)
             ) {
-                heroMetrics.forEach { item ->
+                allPies.forEach { item ->
                     PieChartTile(
                         metric = item,
-                        ringSize = 122.dp,
-                        strokeWidth = 14.dp,
-                        valueFontSize = 24,
-                        modifier = Modifier.weight(1f)
+                        ringSize = ringSize,
+                        strokeWidth = strokeW,
+                        valueFontSize = fontSz,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                 }
-            }
-        }
-
-        // Secondary Row: Compact RAM, VRAM & Disk Pie Charts
-        if (secondaryMetrics.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                secondaryMetrics.forEach { item ->
-                    PieChartTile(
-                        metric = item,
-                        ringSize = 84.dp,
-                        strokeWidth = 10.dp,
-                        valueFontSize = 17,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        // Live Network Throughput Strip
-        if (showNet) {
-            NetworkSpeedCard(stats.netDownKbps, stats.netUpKbps)
-        }
-
-        // Temperatures Strip
-        if (showTemp) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                TempBadge("CPU Temp", stats.cpuTempC, Modifier.weight(1f))
-                TempBadge("GPU Temp", stats.gpuTempC, Modifier.weight(1f))
             }
         }
     }
