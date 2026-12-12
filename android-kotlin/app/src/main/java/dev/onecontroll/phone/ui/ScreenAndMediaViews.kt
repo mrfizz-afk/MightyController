@@ -557,7 +557,7 @@ fun ScreenScreen(client: OneControllClient) {
     if (showWindowsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showWindowsSheet = false },
-            containerColor = OneColors.Card,
+            containerColor = OneColors.Surface,
             contentColor = OneColors.TextPrimary,
         ) {
             Column(
