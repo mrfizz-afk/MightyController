@@ -1,10 +1,10 @@
-use crate::protocol::SystemStatsPayload;
+use crate::protocol::{DiskStat, SystemStatsPayload};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use sysinfo::{Components, Disks, System};
+use std::time::{Duration, Instant};
+use sysinfo::{Components, Disks, Networks, System};
 use tokio::sync::watch;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,21 +38,41 @@ impl StatsMonitor {
             let mut sys = System::new_all();
             let mut disks = Disks::new_with_refreshed_list();
             let mut components = Components::new_with_refreshed_list();
+            let mut networks = Networks::new_with_refreshed_list();
             let mut tick: u32 = 0;
+            let mut last_net_sample = Instant::now();
+            let mut cached_wmi_cpu_temp: Option<f32> = None;
 
             loop {
                 if !active.load(Ordering::Relaxed) || tx.receiver_count() <= 1 {
                     std::thread::sleep(Duration::from_millis(200));
+                    last_net_sample = Instant::now();
                     continue;
                 }
 
                 sys.refresh_cpu_usage();
                 sys.refresh_memory();
+                networks.refresh(true);
                 if tick % 5 == 0 {
                     disks.refresh(true);
                 }
                 components.refresh(true);
-                tick = tick.wrapping_add(1);
+
+                // Compute live network Download / Upload throughput in KB/s
+                let elapsed_secs = last_net_sample.elapsed().as_secs_f32().max(0.1);
+                last_net_sample = Instant::now();
+                let mut rx_bytes: u64 = 0;
+                let mut tx_bytes: u64 = 0;
+                for (iface, data) in networks.iter() {
+                    let lower = iface.to_lowercase();
+                    if lower.contains("loopback") {
+                        continue;
+                    }
+                    rx_bytes = rx_bytes.saturating_add(data.received());
+                    tx_bytes = tx_bytes.saturating_add(data.transmitted());
+                }
+                let net_down_kbps = (rx_bytes as f32 / 1024.0) / elapsed_secs;
+                let net_up_kbps = (tx_bytes as f32 / 1024.0) / elapsed_secs;
 
                 let cpu_name = sys
                     .cpus()
@@ -62,15 +82,28 @@ impl StatsMonitor {
                     .unwrap_or_else(|| "CPU".into());
                 let cpu_percent = sys.global_cpu_usage();
 
-                let cpu_temp_c = components
+                // CPU temperature: try sysinfo Components first, then Windows ThermalZone/LHM WMI every 3 ticks
+                let mut cpu_temp_c = components
                     .iter()
                     .find(|c| {
                         let l = c.label().to_lowercase();
-                        l.contains("cpu") || l.contains("package") || l.contains("tctl") || l.contains("core")
+                        l.contains("cpu")
+                            || l.contains("package")
+                            || l.contains("tctl")
+                            || l.contains("core")
                     })
                     .or_else(|| components.iter().next())
                     .and_then(|c| c.temperature())
-                    .filter(|t| *t > 0.0 && *t < 130.0);
+                    .filter(|t| *t > 10.0 && *t < 125.0);
+
+                if cpu_temp_c.is_none() {
+                    if tick % 3 == 0 {
+                        cached_wmi_cpu_temp = query_windows_cpu_temp();
+                    }
+                    cpu_temp_c = cached_wmi_cpu_temp;
+                }
+
+                tick = tick.wrapping_add(1);
 
                 let ram_total_gb = (sys.total_memory() as f32) / (1024.0 * 1024.0 * 1024.0);
                 let ram_used_gb = (sys.used_memory() as f32) / (1024.0 * 1024.0 * 1024.0);
@@ -80,12 +113,18 @@ impl StatsMonitor {
                     0.0
                 };
 
-                // Primary C:\ disk (or first fixed disk)
-                let (disk_used_gb, disk_total_gb, disk_percent) = disks
+                // Collect ALL disks for the phone's Disks dropdown
+                let mut all_disks: Vec<DiskStat> = disks
                     .iter()
-                    .find(|d| d.mount_point().to_string_lossy().to_uppercase().starts_with("C:"))
-                    .or_else(|| disks.iter().next())
+                    .filter(|d| d.total_space() > 0)
                     .map(|d| {
+                        let mount = d.mount_point().to_string_lossy().to_string();
+                        let label = d.name().to_string_lossy().trim().to_string();
+                        let name = if label.is_empty() {
+                            format!("Local Disk ({})", mount.trim_end_matches('\\'))
+                        } else {
+                            format!("{} ({})", label, mount.trim_end_matches('\\'))
+                        };
                         let total = (d.total_space() as f32) / (1024.0 * 1024.0 * 1024.0);
                         let avail = (d.available_space() as f32) / (1024.0 * 1024.0 * 1024.0);
                         let used = (total - avail).max(0.0);
@@ -94,8 +133,23 @@ impl StatsMonitor {
                         } else {
                             0.0
                         };
-                        (used, total, pct)
+                        DiskStat {
+                            mount,
+                            name,
+                            used_gb: used,
+                            total_gb: total,
+                            percent: pct,
+                        }
                     })
+                    .collect();
+                all_disks.sort_by(|a, b| a.mount.cmp(&b.mount));
+
+                let primary_disk = all_disks
+                    .iter()
+                    .find(|d| d.mount.to_uppercase().starts_with("C:"))
+                    .or_else(|| all_disks.first());
+                let (disk_used_gb, disk_total_gb, disk_percent) = primary_disk
+                    .map(|d| (d.used_gb, d.total_gb, d.percent))
                     .unwrap_or((0.0, 0.0, 0.0));
 
                 let (gpu_name, gpu_percent, vram_used_mb, vram_total_mb, vram_percent, gpu_temp_c) =
@@ -117,6 +171,9 @@ impl StatsMonitor {
                     disk_used_gb,
                     disk_total_gb,
                     disk_percent,
+                    disks: all_disks,
+                    net_down_kbps,
+                    net_up_kbps,
                 };
 
                 let _ = tx.send(payload);
@@ -125,6 +182,37 @@ impl StatsMonitor {
             }
         });
     }
+}
+
+/// Non-admin Windows CPU/ThermalZone temperature fallback (LibreHardwareMonitor / OpenHardwareMonitor / PerfCounters)
+fn query_windows_cpu_temp() -> Option<f32> {
+    let ps = r#"
+$t = $null
+try {
+    $s = Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'CPU|Package|Core|Tctl' } | Select-Object -First 1
+    if ($s) { $t = [float]$s.Value }
+} catch {}
+if ($null -eq $t) {
+    try {
+        $z = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop | Where-Object { $_.Temperature -gt 273 } | Select-Object -First 1
+        if ($z) { $t = ([float]$z.Temperature) - 273.15 }
+    } catch {}
+}
+if ($null -ne $t) { [math]::Round($t, 1) }
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| *v > 10.0 && *v < 125.0)
 }
 
 fn query_nvidia_gpu() -> (String, f32, u32, u32, f32, Option<f32>) {

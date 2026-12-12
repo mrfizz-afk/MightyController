@@ -68,6 +68,15 @@ pub enum ServerMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiskStat {
+    pub mount: String,
+    pub name: String,
+    pub used_gb: f32,
+    pub total_gb: f32,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemStatsPayload {
     pub cpu_name: String,
     pub cpu_percent: f32,
@@ -84,6 +93,9 @@ pub struct SystemStatsPayload {
     pub disk_used_gb: f32,
     pub disk_total_gb: f32,
     pub disk_percent: f32,
+    pub disks: Vec<DiskStat>,
+    pub net_down_kbps: f32,
+    pub net_up_kbps: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
