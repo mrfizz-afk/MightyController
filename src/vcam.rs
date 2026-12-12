@@ -10,8 +10,8 @@ use std::sync::Mutex;
 const CAM_WIDTH: usize = 1280;
 const CAM_HEIGHT: usize = 720;
 const NV12_SIZE: usize = CAM_WIDTH * CAM_HEIGHT * 3 / 2;
-const SHM_HEADER_SIZE: usize = 16; // seq(4) + width(4) + height(4) + active(4)
-const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + NV12_SIZE;
+const SHM_HEADER_SIZE: usize = 20; // seq(4) + width(4) + height(4) + active(4) + front_idx(4)
+const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + NV12_SIZE * 2; // Double-buffered (zero flicker!)
 const SHM_FILE_PATH: &str = r"C:\ProgramData\OneControll\cam_shm.bin";
 const VCAM_CLSID: &str = "{7E4A91B2-5C3D-4F18-9A62-1D8E3B5F7A21}";
 
@@ -95,6 +95,7 @@ struct ShmMapping {
     _map: *mut std::ffi::c_void,
     ptr: *mut u8,
     seq: i32,
+    front_idx: i32,
 }
 
 unsafe impl Send for ShmMapping {}
@@ -182,17 +183,19 @@ impl VirtualCamController {
             }
 
             // Initialize header
-            let header = std::slice::from_raw_parts_mut(ptr as *mut u32, 4);
+            let header = std::slice::from_raw_parts_mut(ptr as *mut u32, 5);
             header[0] = 0;
             header[1] = CAM_WIDTH as u32;
             header[2] = CAM_HEIGHT as u32;
             header[3] = 0;
+            header[4] = 0;
 
             Some(ShmMapping {
                 _file: h_file,
                 _map: h_map,
                 ptr,
                 seq: 0,
+                front_idx: 0,
             })
         }
     }
@@ -324,7 +327,8 @@ impl VirtualCamController {
         }
     }
 
-    /// Scales/letterboxes incoming RGB8 phone camera frame to 1280x720 NV12 and writes to shared memory.
+    /// Scales/letterboxes incoming RGB8 phone camera frame into the BACK NV12 buffer,
+    /// then atomically flips `front_idx` so Frame Server never reads a half-written frame (zero flicker!).
     pub fn write_rgb_frame(&self, src_w: u32, src_h: u32, rgb: &[u8]) {
         let mut guard = self.shm.lock().unwrap();
         let Some(shm) = guard.as_mut() else { return };
@@ -332,8 +336,13 @@ impl VirtualCamController {
             return;
         }
 
+        let back_idx: usize = if shm.front_idx == 0 { 1 } else { 0 };
+
         unsafe {
-            let dst = std::slice::from_raw_parts_mut(shm.ptr.add(SHM_HEADER_SIZE), NV12_SIZE);
+            let dst = std::slice::from_raw_parts_mut(
+                shm.ptr.add(SHM_HEADER_SIZE + back_idx * NV12_SIZE),
+                NV12_SIZE,
+            );
             let (y_plane, uv_plane) = dst.split_at_mut(CAM_WIDTH * CAM_HEIGHT);
 
             // Compute letterboxed fit inside 1280x720
@@ -380,11 +389,15 @@ impl VirtualCamController {
                 }
             }
 
+            // Publish completed back buffer atomically
+            std::sync::atomic::fence(Ordering::Release);
+            shm.front_idx = back_idx as i32;
             shm.seq = shm.seq.wrapping_add(1);
-            let header = std::slice::from_raw_parts_mut(shm.ptr as *mut u32, 4);
+            let header = std::slice::from_raw_parts_mut(shm.ptr as *mut u32, 5);
             header[1] = CAM_WIDTH as u32;
             header[2] = CAM_HEIGHT as u32;
             header[3] = 1;
+            std::ptr::write_volatile(shm.ptr.add(16) as *mut i32, shm.front_idx);
             std::ptr::write_volatile(shm.ptr as *mut i32, shm.seq);
         }
     }

@@ -55,7 +55,7 @@ class PhoneMicStreamer(
         val bufSize = maxOf(minBuf, frameBytes * 6)
 
         val ar = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,

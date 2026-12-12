@@ -343,7 +343,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let st = state.clone();
         let ui_weak = ui.as_weak();
         ui.on_cycle_audio_output(move || {
-            let devs = &st.media.available_output_devices;
+            let devs = st.media.refresh_devices();
             if devs.is_empty() {
                 return;
             }
@@ -398,21 +398,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     {
+        let st = state.clone();
         let ui_weak = ui.as_weak();
         ui.on_install_virtual_mic(move || {
+            let st_bg = st.clone();
             let ui_w = ui_weak.clone();
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_status_banner(SharedString::from("Downloading & installing Virtual Mic driver (approve UAC prompt)..."));
+                ui.set_status_banner(SharedString::from("Installing bundled Virtual Mic driver (approve UAC prompt)..."));
             }
             std::thread::spawn(move || {
                 let res = vcam::install_virtual_mic_driver();
+                let selected = st_bg.media.auto_select_vb_cable();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
-                        let msg = match res {
-                            Ok(ok) => ok,
-                            Err(err) => err,
+                        let msg = match (res, selected) {
+                            (Ok(_), Some(dev)) => format!("Virtual Mic ready! Routed to {}. Select 'CABLE Output' in Discord.", dev),
+                            (Ok(ok), None) => ok,
+                            (Err(err), _) => err,
                         };
                         ui.set_status_banner(SharedString::from(msg));
+                        sync_ui(&ui, &st_bg);
                     }
                 });
             });

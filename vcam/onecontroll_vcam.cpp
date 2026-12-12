@@ -43,7 +43,8 @@ struct OneControllShm {
     UINT32 width;
     UINT32 height;
     UINT32 active;
-    UINT8  nv12[kNv12Size];
+    volatile LONG front_idx; // 0 or 1 — atomic double-buffer index (eliminates flickering/tearing!)
+    UINT8  nv12[2][kNv12Size];
 };
 #pragma pack(pop)
 
@@ -240,7 +241,9 @@ void OneControllStream::CloseSharedMemory() {
 void OneControllStream::FillFrame(BYTE* dst) {
     if (!m_pShm) OpenSharedMemory();
     if (m_pShm && m_pShm->active == 1 && m_pShm->width == kCamWidth && m_pShm->height == kCamHeight) {
-        std::memcpy(dst, m_pShm->nv12, kNv12Size);
+        LONG idx = InterlockedCompareExchange(const_cast<LONG*>(&m_pShm->front_idx), 0, 0);
+        idx = (idx == 1) ? 1 : 0;
+        std::memcpy(dst, m_pShm->nv12[idx], kNv12Size);
         return;
     }
     // Visible OneControll standby slate (#0E1116 ground with a centered teal accent bar so

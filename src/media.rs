@@ -14,7 +14,7 @@ pub struct MediaReceiver {
     pub mic_muted: Arc<AtomicBool>,
     pub mic_level: Arc<AtomicU32>,
     pub output_device_name: Arc<Mutex<String>>,
-    pub available_output_devices: Vec<String>,
+    pub available_output_devices: Arc<Mutex<Vec<String>>>,
     pub camera_active: Arc<AtomicBool>,
     /// 0, 90, 180, 270 degrees clockwise
     pub camera_rotation: Arc<AtomicU32>,
@@ -33,12 +33,10 @@ impl MediaReceiver {
         let (camera_tx, _) = broadcast::channel(2);
         let (raw_camera_tx, raw_camera_rx) = watch::channel(Arc::new(Vec::new()));
         let devices = list_output_devices();
-        let virtual_cable = devices.iter().find(|d| {
-            let l = d.to_lowercase();
-            l.contains("cable input") || l.contains("vb-audio") || l.contains("virtual")
-        });
+        // Auto-select VB-Audio Virtual Cable ("CABLE Input") specifically — never NVIDIA Virtual Audio!
+        let virtual_cable = find_vb_cable_device(&devices);
         let (initial_dev, initial_muted) = match virtual_cable {
-            Some(name) => (name.clone(), false),
+            Some(name) => (name, false),
             None => (
                 devices
                     .first()
@@ -53,7 +51,7 @@ impl MediaReceiver {
             mic_muted: Arc::new(AtomicBool::new(initial_muted)),
             mic_level: Arc::new(AtomicU32::new(0)),
             output_device_name: Arc::new(Mutex::new(initial_dev)),
-            available_output_devices: devices,
+            available_output_devices: Arc::new(Mutex::new(devices)),
             camera_active: Arc::new(AtomicBool::new(false)),
             camera_rotation: Arc::new(AtomicU32::new(0)),
             camera_mirror: Arc::new(AtomicBool::new(false)),
@@ -68,11 +66,29 @@ impl MediaReceiver {
         receiver
     }
 
+    pub fn refresh_devices(&self) -> Vec<String> {
+        let fresh = list_output_devices();
+        *self.available_output_devices.lock().unwrap() = fresh.clone();
+        fresh
+    }
+
+    pub fn auto_select_vb_cable(&self) -> Option<String> {
+        let fresh = self.refresh_devices();
+        if let Some(vb) = find_vb_cable_device(&fresh) {
+            self.select_output_device(&vb);
+            return Some(vb);
+        }
+        None
+    }
+
     pub fn select_output_device(&self, name: &str) {
         *self.output_device_name.lock().unwrap() = name.to_string();
         let lower = name.to_lowercase();
-        if lower.contains("cable input") || lower.contains("vb-audio") || lower.contains("virtual") {
+        if lower.contains("cable input") || lower.contains("vb-audio") {
             self.mic_muted.store(false, Ordering::Relaxed);
+        } else {
+            // Mute speaker output by default when switching away from VB-Cable to prevent echo
+            self.mic_muted.store(true, Ordering::Relaxed);
         }
         self.audio_restart_flag.fetch_add(1, Ordering::Relaxed);
     }
@@ -231,7 +247,7 @@ impl MediaReceiver {
                         move |data: &mut [f32], _| {
                             let mut q = q_cb.lock().unwrap();
                             if !primed {
-                                if q.len() >= 1440 {
+                                if q.len() >= 960 {
                                     primed = true;
                                     s0 = q.pop_front().unwrap_or(0.0);
                                     s1 = q.pop_front().unwrap_or(0.0);
@@ -248,13 +264,14 @@ impl MediaReceiver {
                                     if let Some(next) = q.pop_front() {
                                         s1 = next;
                                     } else {
-                                        s1 *= 0.85;
+                                        s1 *= 0.90;
                                         if s1.abs() < 0.0005 {
                                             primed = false;
                                         }
                                     }
                                 }
-                                let sample = s0 + (s1 - s0) * (frac as f32);
+                                // +5 dB clean soft-limited voice gain for Discord/Messenger
+                                let sample = ((s0 + (s1 - s0) * (frac as f32)) * 1.75).clamp(-0.98, 0.98);
                                 for out in frame.iter_mut() {
                                     *out = sample;
                                 }
@@ -268,7 +285,7 @@ impl MediaReceiver {
                         move |data: &mut [i16], _| {
                             let mut q = q_cb.lock().unwrap();
                             if !primed {
-                                if q.len() >= 1440 {
+                                if q.len() >= 960 {
                                     primed = true;
                                     s0 = q.pop_front().unwrap_or(0.0);
                                     s1 = q.pop_front().unwrap_or(0.0);
@@ -285,13 +302,13 @@ impl MediaReceiver {
                                     if let Some(next) = q.pop_front() {
                                         s1 = next;
                                     } else {
-                                        s1 *= 0.85;
+                                        s1 *= 0.90;
                                         if s1.abs() < 0.0005 {
                                             primed = false;
                                         }
                                     }
                                 }
-                                let sample = (s0 + (s1 - s0) * (frac as f32)).clamp(-1.0, 1.0);
+                                let sample = ((s0 + (s1 - s0) * (frac as f32)) * 1.75).clamp(-0.98, 0.98);
                                 let v = (sample * 32767.0) as i16;
                                 for out in frame.iter_mut() {
                                     *out = v;
@@ -319,6 +336,22 @@ impl MediaReceiver {
             }
         });
     }
+}
+
+fn find_vb_cable_device(devices: &[String]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| {
+            let l = d.to_lowercase();
+            l.contains("cable input") && !l.contains("nvidia")
+        })
+        .or_else(|| {
+            devices.iter().find(|d| {
+                let l = d.to_lowercase();
+                l.contains("vb-audio") && !l.contains("nvidia")
+            })
+        })
+        .cloned()
 }
 
 fn list_output_devices() -> Vec<String> {
