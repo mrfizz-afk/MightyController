@@ -106,6 +106,9 @@ class OneControllClient(private val context: Context) {
     private val _streaming = MutableStateFlow(false)
     val streaming = _streaming.asStateFlow()
 
+    private val _monitorCount = MutableStateFlow(1)
+    val monitorCount = _monitorCount.asStateFlow()
+
     private val _commands = MutableStateFlow<List<RemoteCommand>>(emptyList())
     val commands = _commands.asStateFlow()
 
@@ -267,6 +270,7 @@ class OneControllClient(private val context: Context) {
                         "welcome" -> {
                             _pcName.value = json.optString("pc_name", fallbackName)
                             _streaming.value = json.optBoolean("screen_share_active", false)
+                            _monitorCount.value = json.optInt("monitor_count", 1).coerceAtLeast(1)
                         }
                         "commands" -> {
                             val arr = json.optJSONArray("commands") ?: JSONArray()
@@ -418,7 +422,13 @@ class OneControllClient(private val context: Context) {
     fun requestClipboard() = sendJson(JSONObject().put("type", "request_clipboard"))
     fun pushClipboard(text: String) = sendJson(JSONObject().put("type", "set_clipboard").put("text", text))
 
-    fun setScreenShare(enabled: Boolean, fps: Int = 30, quality: Int = 60, maxWidth: Int = 1280) {
+    fun setScreenShare(
+        enabled: Boolean,
+        fps: Int = 30,
+        quality: Int = 55,
+        maxWidth: Int = 960,
+        monitorIndex: Int = 0,
+    ) {
         _streaming.value = enabled
         if (!enabled) _screenFrame.value = null
         sendJson(
@@ -428,6 +438,7 @@ class OneControllClient(private val context: Context) {
                 .put("fps", fps)
                 .put("quality", quality)
                 .put("max_width", maxWidth)
+                .put("monitor_index", monitorIndex)
         )
     }
 

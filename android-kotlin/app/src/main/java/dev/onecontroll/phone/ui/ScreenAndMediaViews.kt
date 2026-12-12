@@ -17,6 +17,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -59,30 +62,45 @@ fun ScreenScreen(client: OneControllClient) {
     val connected by client.connected.collectAsState()
     val streaming by client.streaming.collectAsState()
     val frame by client.screenFrame.collectAsState()
+    val monitorCount by client.monitorCount.collectAsState()
 
     var targetFps by remember { mutableIntStateOf(30) }
     var maxWidth by remember { mutableIntStateOf(960) }
+    // 0 = Mirror Primary Display, 1 = 2nd Monitor (Extended Display)
+    var monitorIndex by remember { mutableIntStateOf(0) }
     // Trackpad mode = precision relative cursor anywhere on stream (default); Touch mode = direct tap-to-pixel
     var trackpadMode by remember { mutableStateOf(true) }
-    var zoomed by remember { mutableStateOf(false) }
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var quickText by remember { mutableStateOf("") }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
 
+    fun resetZoom() {
+        zoomScale = 1f
+        panOffset = Offset.Zero
+    }
+
+    // Invert pinch-zoom + pan before mapping to normalized [0..1, 0..1] PC monitor coordinates
     fun mapToNormalized(offset: Offset): Pair<Float, Float>? {
         val bmp = frame ?: return null
         if (boxSize.width <= 0 || boxSize.height <= 0) return null
-        val bw = bmp.width.toFloat()
-        val bh = bmp.height.toFloat()
         val vw = boxSize.width.toFloat()
         val vh = boxSize.height.toFloat()
-        val scale = minOf(vw / bw, vh / bh)
-        val drawnW = bw * scale
-        val drawnH = bh * scale
+        val cx = vw / 2f
+        val cy = vh / 2f
+        val unzoomedX = (offset.x - cx - panOffset.x) / zoomScale + cx
+        val unzoomedY = (offset.y - cy - panOffset.y) / zoomScale + cy
+
+        val bw = bmp.width.toFloat()
+        val bh = bmp.height.toFloat()
+        val fitScale = minOf(vw / bw, vh / bh)
+        val drawnW = bw * fitScale
+        val drawnH = bh * fitScale
         val left = (vw - drawnW) / 2f
         val top = (vh - drawnH) / 2f
-        val nx = ((offset.x - left) / drawnW).coerceIn(0f, 1f)
-        val ny = ((offset.y - top) / drawnH).coerceIn(0f, 1f)
+        val nx = ((unzoomedX - left) / drawnW).coerceIn(0f, 1f)
+        val ny = ((unzoomedY - top) / drawnH).coerceIn(0f, 1f)
         return nx to ny
     }
 
@@ -92,7 +110,7 @@ fun ScreenScreen(client: OneControllClient) {
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Live PC Screen with Dual Mode: Precision Trackpad OR Direct Touch
+        // Live PC Screen with Pinch-to-Zoom (1x-4x), Pan, 2nd Monitor Support & Dual Cursor/Touch Mode
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -101,10 +119,8 @@ fun ScreenScreen(client: OneControllClient) {
                 .background(androidx.compose.ui.graphics.Color(0xFF080A0D))
                 .border(1.dp, if (streaming) OneColors.AccentBorder else OneColors.BorderSubtle, RoundedCornerShape(14.dp))
                 .onSizeChanged { boxSize = it }
-                .pointerInput(connected, streaming, trackpadMode) {
-                    if (!connected || !streaming || !trackpadMode) return@pointerInput
-                    // Precision Trackpad Mode on top of live stream:
-                    // 1-finger drag = accurate cursor, tap = left click, 2-finger drag = smooth scroll
+                .pointerInput(connected, streaming, trackpadMode, boxSize) {
+                    if (!connected || !streaming) return@pointerInput
                     var lastTapMs = 0L
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -112,87 +128,94 @@ fun ScreenScreen(client: OneControllClient) {
                         var totalMoved = 0f
                         var prevX = down.position.x
                         var prevY = down.position.y
-                        var wasTwoFinger = false
+                        var wasMultiTouch = false
+                        var touchDragging = false
 
                         while (true) {
                             val event = awaitPointerEvent()
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) {
                                 val elapsed = System.currentTimeMillis() - downTime
-                                if (!wasTwoFinger && totalMoved < 14f) {
-                                    if (elapsed > 450) {
-                                        client.mouseClick("right", false)
-                                    } else if (System.currentTimeMillis() - lastTapMs < 280) {
-                                        client.mouseClick("left", true)
-                                        lastTapMs = 0L
+                                if (touchDragging) {
+                                    mapToNormalized(Offset(prevX, prevY))?.let { (nx, ny) ->
+                                        client.mouseUpAbs(nx, ny, "left")
+                                    }
+                                } else if (!wasMultiTouch && totalMoved < 14f) {
+                                    if (trackpadMode) {
+                                        if (elapsed > 450) {
+                                            client.mouseClick("right", false)
+                                        } else if (System.currentTimeMillis() - lastTapMs < 280) {
+                                            client.mouseClick("left", true)
+                                            lastTapMs = 0L
+                                        } else {
+                                            client.mouseClick("left", false)
+                                            lastTapMs = System.currentTimeMillis()
+                                        }
                                     } else {
-                                        client.mouseClick("left", false)
-                                        lastTapMs = System.currentTimeMillis()
+                                        mapToNormalized(down.position)?.let { (nx, ny) ->
+                                            if (elapsed > 450) {
+                                                client.mouseTapAbs(nx, ny, "right", false)
+                                            } else if (System.currentTimeMillis() - lastTapMs < 280) {
+                                                client.mouseTapAbs(nx, ny, "left", true)
+                                                lastTapMs = 0L
+                                            } else {
+                                                client.mouseTapAbs(nx, ny, "left", false)
+                                                lastTapMs = System.currentTimeMillis()
+                                            }
+                                        }
                                     }
                                 }
                                 break
                             }
                             if (pressed.size >= 2) {
-                                wasTwoFinger = true
-                                val avgY = pressed.map { it.position.y }.average().toFloat()
-                                val dy = avgY - prevY
-                                if (abs(dy) >= 10f) {
-                                    client.mouseScroll(0, (dy / 14f).roundToInt())
-                                    prevY = avgY
+                                wasMultiTouch = true
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+                                if (abs(zoomChange - 1f) > 0.01f || newScale > 1.02f) {
+                                    zoomScale = newScale
+                                    if (newScale <= 1.02f) {
+                                        panOffset = Offset.Zero
+                                    } else {
+                                        val maxPanX = (boxSize.width * (newScale - 1f)) / 2f
+                                        val maxPanY = (boxSize.height * (newScale - 1f)) / 2f
+                                        panOffset = Offset(
+                                            (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                            (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                        )
+                                    }
+                                } else if (abs(panChange.y) >= 8f) {
+                                    // At 1x zoom, 2-finger vertical drag scrolls the PC window!
+                                    client.mouseScroll(0, (panChange.y / 14f).roundToInt())
                                 }
                                 pressed.forEach { it.consume() }
-                            } else {
+                            } else if (!wasMultiTouch) {
                                 val p = pressed.first()
                                 val dx = p.position.x - prevX
                                 val dy = p.position.y - prevY
                                 prevX = p.position.x
                                 prevY = p.position.y
                                 totalMoved += abs(dx) + abs(dy)
-                                if (abs(dx) >= 0.6f || abs(dy) >= 0.6f) {
-                                    // Precision scaling: fine slow movements stay 1:1, faster flicks accelerate
-                                    val speed = abs(dx) + abs(dy)
-                                    val mult = if (speed < 4f) 1.0f else if (speed < 14f) 1.5f else 2.2f
-                                    client.mouseMove((dx * mult).roundToInt(), (dy * mult).roundToInt())
+                                if (trackpadMode) {
+                                    if (abs(dx) >= 0.6f || abs(dy) >= 0.6f) {
+                                        val speed = abs(dx) + abs(dy)
+                                        val mult = if (speed < 4f) 1.0f else if (speed < 14f) 1.5f else 2.2f
+                                        client.mouseMove((dx * mult).roundToInt(), (dy * mult).roundToInt())
+                                    }
+                                } else if (totalMoved > 14f) {
+                                    mapToNormalized(p.position)?.let { (nx, ny) ->
+                                        if (!touchDragging) {
+                                            touchDragging = true
+                                            client.mouseDownAbs(nx, ny, "left")
+                                        } else {
+                                            client.mouseMoveAbs(nx, ny)
+                                        }
+                                    }
                                 }
                                 p.consume()
                             }
                         }
                     }
-                }
-                .pointerInput(connected, streaming, trackpadMode, frame, boxSize) {
-                    if (!connected || !streaming || trackpadMode) return@pointerInput
-                    detectTapGestures(
-                        onTap = { pos ->
-                            mapToNormalized(pos)?.let { (nx, ny) -> client.mouseTapAbs(nx, ny, "left", false) }
-                        },
-                        onDoubleTap = { pos ->
-                            mapToNormalized(pos)?.let { (nx, ny) -> client.mouseTapAbs(nx, ny, "left", true) }
-                        },
-                        onLongPress = { pos ->
-                            mapToNormalized(pos)?.let { (nx, ny) -> client.mouseTapAbs(nx, ny, "right", false) }
-                        }
-                    )
-                }
-                .pointerInput(connected, streaming, trackpadMode, frame, boxSize) {
-                    if (!connected || !streaming || trackpadMode) return@pointerInput
-                    var lastDragPos = Offset.Zero
-                    detectDragGestures(
-                        onDragStart = { start ->
-                            lastDragPos = start
-                            mapToNormalized(start)?.let { (nx, ny) -> client.mouseDownAbs(nx, ny, "left") }
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            lastDragPos = change.position
-                            mapToNormalized(change.position)?.let { (nx, ny) -> client.mouseMoveAbs(nx, ny) }
-                        },
-                        onDragEnd = {
-                            mapToNormalized(lastDragPos)?.let { (nx, ny) -> client.mouseUpAbs(nx, ny, "left") }
-                        },
-                        onDragCancel = {
-                            mapToNormalized(lastDragPos)?.let { (nx, ny) -> client.mouseUpAbs(nx, ny, "left") }
-                        }
-                    )
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -205,21 +228,26 @@ fun ScreenScreen(client: OneControllClient) {
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer(
-                            scaleX = if (zoomed) 1.85f else 1f,
-                            scaleY = if (zoomed) 1.85f else 1f,
+                            scaleX = zoomScale,
+                            scaleY = zoomScale,
+                            translationX = panOffset.x,
+                            translationY = panOffset.y,
                         )
                 )
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                     Text(
-                        if (!connected) "Connect to a PC first" else if (streaming) "Waiting for frame..." else "Screen share paused",
+                        if (!connected) "Connect to a PC first" else if (streaming) "Waiting for frame..." else if (monitorIndex == 1) "2nd Monitor ready" else "Screen share paused",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = OneColors.TextPrimary
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Cursor Mode lets you glide the Windows mouse with full precision while watching the live screen. Switch to Direct Touch anytime.",
+                        if (monitorIndex == 1 && monitorCount < 2)
+                            "Windows reports 1 display. Extend display in Windows Settings (or add a Virtual Display Driver) to extend onto your phone, then your mouse travels right onto this screen."
+                        else
+                            "Pinch to zoom up to 4×. Cursor Mode glides the Windows mouse precisely; Touch Mode taps exact pixels.",
                         fontSize = 12.5.sp,
                         color = OneColors.TextMuted
                     )
@@ -248,7 +276,7 @@ fun ScreenScreen(client: OneControllClient) {
                 contentPadding = PaddingValues(horizontal = 8.dp)
             ) { Text(if (showKeyboardBar) "Hide KB" else "Keyboard", fontSize = 12.5.sp) }
             Button(
-                onClick = { client.setScreenShare(!streaming, targetFps, 52, maxWidth) },
+                onClick = { client.setScreenShare(!streaming, targetFps, 52, maxWidth, monitorIndex) },
                 enabled = connected,
                 modifier = Modifier.weight(1.2f).height(44.dp),
                 contentPadding = PaddingValues(horizontal = 8.dp),
@@ -261,7 +289,7 @@ fun ScreenScreen(client: OneControllClient) {
             }
         }
 
-        // Inline Keyboard & Shortcuts bar while streaming
+        // Inline Keyboard & Shortcuts Dropdown while streaming
         if (showKeyboardBar) {
             TonalCard {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -290,46 +318,49 @@ fun ScreenScreen(client: OneControllClient) {
                         colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
                     ) { Text("Send") }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                    QuickKeyChip("Enter", connected, Modifier.weight(1f)) { client.pressKey("enter") }
-                    QuickKeyChip("Back", connected, Modifier.weight(1f)) { client.pressKey("backspace") }
-                    QuickKeyChip("Esc", connected, Modifier.weight(1f)) { client.pressKey("escape") }
-                    QuickKeyChip("Tab", connected, Modifier.weight(1f)) { client.pressKey("tab") }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                    QuickKeyChip("Ctrl+C", connected, Modifier.weight(1f)) { client.pressKey("ctrl+c") }
-                    QuickKeyChip("Ctrl+V", connected, Modifier.weight(1f)) { client.pressKey("ctrl+v") }
-                    QuickKeyChip("Alt+Tab", connected, Modifier.weight(1f)) { client.pressKey("alt+tab") }
-                    QuickKeyChip("Win+D", connected, Modifier.weight(1f)) { client.pressKey("win+d") }
-                }
+                KeyboardShortcutsDropdown(client = client, connected = connected)
             }
         }
 
-        // Compact Stream & Mode chips
+        // Display Mode (Mirror vs 2nd Monitor) + Cursor/Touch + Zoom Reset + Quality chips
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             FilterChip(
-                selected = trackpadMode,
-                onClick = { trackpadMode = true },
-                label = { Text("Cursor", fontSize = 11.5.sp) },
-            )
-            FilterChip(
-                selected = !trackpadMode,
-                onClick = { trackpadMode = false },
-                label = { Text("Touch", fontSize = 11.5.sp) },
-            )
-            FilterChip(
-                selected = zoomed,
-                onClick = { zoomed = !zoomed },
-                label = { Text(if (zoomed) "2×" else "1×", fontSize = 11.5.sp) },
-            )
-            FilterChip(
-                selected = maxWidth == 960,
+                selected = monitorIndex == 0,
                 onClick = {
-                    maxWidth = if (maxWidth == 960) 1280 else 960
-                    if (streaming) client.setScreenShare(true, targetFps, if (maxWidth == 960) 48 else 58, maxWidth)
+                    monitorIndex = 0
+                    if (streaming) client.setScreenShare(true, targetFps, 52, maxWidth, 0)
                 },
-                label = { Text(if (maxWidth == 960) "Fast" else "720p", fontSize = 11.5.sp) },
+                label = { Text("Mirror", fontSize = 11.5.sp) },
             )
+            FilterChip(
+                selected = monitorIndex == 1,
+                onClick = {
+                    monitorIndex = 1
+                    if (streaming) client.setScreenShare(true, targetFps, 52, maxWidth, 1)
+                },
+                label = { Text("2nd Mon", fontSize = 11.5.sp) },
+            )
+            FilterChip(
+                selected = trackpadMode,
+                onClick = { trackpadMode = !trackpadMode },
+                label = { Text(if (trackpadMode) "Cursor" else "Touch", fontSize = 11.5.sp) },
+            )
+            if (zoomScale > 1.05f) {
+                FilterChip(
+                    selected = true,
+                    onClick = { resetZoom() },
+                    label = { Text("${String.format("%.1f", zoomScale)}× ↺", fontSize = 11.5.sp) },
+                )
+            } else {
+                FilterChip(
+                    selected = maxWidth == 1280,
+                    onClick = {
+                        maxWidth = if (maxWidth == 960) 1280 else 960
+                        if (streaming) client.setScreenShare(true, targetFps, if (maxWidth == 960) 48 else 58, maxWidth, monitorIndex)
+                    },
+                    label = { Text(if (maxWidth == 960) "Fast" else "720p", fontSize = 11.5.sp) },
+                )
+            }
         }
     }
 }

@@ -581,34 +581,108 @@ fun TouchpadScreen(client: OneControllClient) {
                 ) { Text("Send") }
             }
 
+            // Clean Keyboard Shortcuts Dropdown below Type text (replaces cluttered multi-row chips)
+            KeyboardShortcutsDropdown(client = client, connected = connected)
+
+            // Compact 1-row essentials + clipboard
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 QuickKeyChip("Enter", connected, Modifier.weight(1f)) { client.pressKey("enter") }
                 QuickKeyChip("Back", connected, Modifier.weight(1f)) { client.pressKey("backspace") }
-                QuickKeyChip("Esc", connected, Modifier.weight(1f)) { client.pressKey("escape") }
-                QuickKeyChip("Win", connected, Modifier.weight(1f)) { client.pressKey("win") }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                QuickKeyChip("Play/Pause", connected, Modifier.weight(1.6f)) { client.pressKey("media_play_pause") }
-                QuickKeyChip("Vol -", connected, Modifier.weight(1f)) { client.pressKey("volume_down") }
-                QuickKeyChip("Vol +", connected, Modifier.weight(1f)) { client.pressKey("volume_up") }
-                QuickKeyChip("Mute", connected, Modifier.weight(1f)) { client.pressKey("volume_mute") }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                QuickKeyChip("Alt+Tab", connected, Modifier.weight(1f)) { client.pressKey("alt+tab") }
-                QuickKeyChip("Ctrl+C", connected, Modifier.weight(1f)) { client.pressKey("ctrl+c") }
-                QuickKeyChip("Ctrl+V", connected, Modifier.weight(1f)) { client.pressKey("ctrl+v") }
-                QuickKeyChip("Win+D", connected, Modifier.weight(1f)) { client.pressKey("win+d") }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                QuickKeyChip("Pull PC Clipboard", connected, Modifier.weight(1f)) { client.requestClipboard() }
-                QuickKeyChip("Push Phone Clipboard", connected, Modifier.weight(1f)) {
+                QuickKeyChip("Play/Pause", connected, Modifier.weight(1.3f)) { client.pressKey("media_play_pause") }
+                QuickKeyChip("Pull Clip", connected, Modifier.weight(1.1f)) { client.requestClipboard() }
+                QuickKeyChip("Push Clip", connected, Modifier.weight(1.1f)) {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                     if (text.isNotEmpty()) client.pushClipboard(text)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun KeyboardShortcutsDropdown(client: OneControllClient, connected: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+
+    val shortcuts = remember {
+        listOf(
+            "Enter" to "enter",
+            "Backspace" to "backspace",
+            "Escape (Esc)" to "escape",
+            "Tab" to "tab",
+            "Delete" to "delete",
+            "Space" to "space",
+            "Windows Key" to "win",
+            "Copy (Ctrl+C)" to "ctrl+c",
+            "Paste (Ctrl+V)" to "ctrl+v",
+            "Cut (Ctrl+X)" to "ctrl+x",
+            "Undo (Ctrl+Z)" to "ctrl+z",
+            "Redo (Ctrl+Y)" to "ctrl+y",
+            "Select All (Ctrl+A)" to "ctrl+a",
+            "Save (Ctrl+S)" to "ctrl+s",
+            "Find (Ctrl+F)" to "ctrl+f",
+            "Switch App (Alt+Tab)" to "alt+tab",
+            "Show Desktop (Win+D)" to "win+d",
+            "Close Window (Alt+F4)" to "alt+f4",
+            "Task Manager (Ctrl+Shift+Esc)" to "ctrl+shift+esc",
+            "File Explorer (Win+E)" to "win+e",
+            "Lock PC (Win+L)" to "win+l",
+            "Fullscreen (F11)" to "f11",
+            "Refresh (F5)" to "f5",
+            "New Tab (Ctrl+T)" to "ctrl+t",
+            "Close Tab (Ctrl+W)" to "ctrl+w",
+            "Reopen Tab (Ctrl+Shift+T)" to "ctrl+shift+t",
+            "Media Play / Pause" to "media_play_pause",
+            "Next Track" to "media_next",
+            "Previous Track" to "media_prev",
+            "Volume Up" to "volume_up",
+            "Volume Down" to "volume_down",
+            "Mute Audio" to "volume_mute",
+            "Arrow Up" to "up",
+            "Arrow Down" to "down",
+            "Arrow Left" to "left",
+            "Arrow Right" to "right",
+            "Home" to "home",
+            "End" to "end",
+            "Page Up" to "pageup",
+            "Page Down" to "pagedown",
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = connected,
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, OneColors.BorderStrong)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Keyboard Shortcuts (40+ keys)", fontSize = 13.sp, color = OneColors.TextPrimary)
+                Icon(Icons.Outlined.ArrowDropDown, contentDescription = "Open shortcuts", tint = OneColors.Accent)
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier
+                .fillMaxWidth(0.88f)
+                .heightIn(max = 340.dp)
+                .background(OneColors.SurfaceHigh)
+        ) {
+            shortcuts.forEach { (label, keyCode) ->
+                DropdownMenuItem(
+                    text = { Text(label, color = OneColors.TextPrimary, fontSize = 13.5.sp) },
+                    onClick = {
+                        client.pressKey(keyCode)
+                        expanded = false
+                    }
+                )
             }
         }
     }
