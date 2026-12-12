@@ -1,7 +1,9 @@
 package dev.onecontroll.phone.ui
 
+import android.app.Activity
 import android.content.Context
-import android.content.res.Configuration
+import android.content.pm.ActivityInfo
+import android.view.WindowManager
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -13,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.Tune
@@ -26,13 +29,17 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import dev.onecontroll.phone.net.DiskStatItem
 import dev.onecontroll.phone.net.OneControllClient
 import dev.onecontroll.phone.net.SystemStats
 import dev.onecontroll.phone.theme.OneColors
@@ -47,6 +54,12 @@ private fun tempColor(tempC: Float): Color = when {
     tempC >= 82f -> OneColors.Danger
     tempC >= 70f -> OneColors.Warning
     else -> OneColors.Accent
+}
+
+private fun formatSpeed(kbps: Float): String = when {
+    kbps >= 1024f -> String.format("%.2f MB/s", kbps / 1024f)
+    kbps >= 10f -> String.format("%.0f KB/s", kbps)
+    else -> String.format("%.1f KB/s", kbps)
 }
 
 @Composable
@@ -67,26 +80,48 @@ fun StatsScreen(
     var showVram by remember { mutableStateOf(prefs.getBoolean("show_vram", true)) }
     var showTemp by remember { mutableStateOf(prefs.getBoolean("show_temp", true)) }
     var showDisk by remember { mutableStateOf(prefs.getBoolean("show_disk", true)) }
+    var showNet by remember { mutableStateOf(prefs.getBoolean("show_net", true)) }
     var intervalMs by remember { mutableLongStateOf(prefs.getLong("interval_ms", 1000L)) }
+    var selectedDiskMount by remember { mutableStateOf(prefs.getString("selected_disk", "") ?: "") }
+    var diskMenuExpanded by remember { mutableStateOf(false) }
 
     fun savePref(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
 
-    // Stream live telemetry only while Stats tab is open
+    val activeDisk: DiskStatItem? = remember(stats.disks, selectedDiskMount) {
+        stats.disks.find { it.mount == selectedDiskMount } ?: stats.disks.firstOrNull()
+    }
+
+    // Keep live telemetry streaming while connected once user visits Stats
     LaunchedEffect(connected, intervalMs) {
         if (connected) {
             client.setStatsStream(true, intervalMs)
         }
     }
-    DisposableEffect(Unit) {
+
+    // Portrait Dock Mode: lock portrait, keep screen awake, hide system bars
+    DisposableEffect(fullscreen) {
+        val activity = context as? Activity
+        if (fullscreen && activity != null) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
         onDispose {
-            client.setStatsStream(false)
-            if (fullscreen) onToggleFullscreen(false)
+            if (fullscreen && activity != null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 
     if (fullscreen) {
-        FullscreenPieStatsView(
+        PortraitDockView(
             stats = stats,
+            activeDisk = activeDisk,
             connected = connected,
             showCpu = showCpu,
             showRam = showRam,
@@ -94,6 +129,7 @@ fun StatsScreen(
             showVram = showVram,
             showTemp = showTemp,
             showDisk = showDisk,
+            showNet = showNet,
             onExitFullscreen = { onToggleFullscreen(false) }
         )
         return
@@ -106,7 +142,7 @@ fun StatsScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header + Customize + Fullscreen Pie Charts button
+        // Header + Customize + Portrait Dock Fullscreen button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -133,12 +169,12 @@ fun StatsScreen(
                 ) {
                     Icon(Icons.Outlined.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Fullscreen", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Dock", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        // Customization panel (inline, persisted)
+        // Customization panel
         if (showCustomize) {
             TonalCard {
                 Text("Visible metrics", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
@@ -146,11 +182,12 @@ fun StatsScreen(
                     FilterChip(selected = showCpu, onClick = { showCpu = !showCpu; savePref("show_cpu", showCpu) }, label = { Text("CPU") })
                     FilterChip(selected = showRam, onClick = { showRam = !showRam; savePref("show_ram", showRam) }, label = { Text("RAM") })
                     FilterChip(selected = showGpu, onClick = { showGpu = !showGpu; savePref("show_gpu", showGpu) }, label = { Text("GPU") })
+                    FilterChip(selected = showVram, onClick = { showVram = !showVram; savePref("show_vram", showVram) }, label = { Text("VRAM") })
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    FilterChip(selected = showVram, onClick = { showVram = !showVram; savePref("show_vram", showVram) }, label = { Text("VRAM") })
+                    FilterChip(selected = showNet, onClick = { showNet = !showNet; savePref("show_net", showNet) }, label = { Text("Network") })
                     FilterChip(selected = showTemp, onClick = { showTemp = !showTemp; savePref("show_temp", showTemp) }, label = { Text("Temp") })
-                    FilterChip(selected = showDisk, onClick = { showDisk = !showDisk; savePref("show_disk", showDisk) }, label = { Text("Disk") })
+                    FilterChip(selected = showDisk, onClick = { showDisk = !showDisk; savePref("show_disk", showDisk) }, label = { Text("Disks") })
                 }
                 Text("Refresh rate", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -205,14 +242,81 @@ fun StatsScreen(
                 percent = stats.vramPercent
             )
         }
+        if (showNet) {
+            NetworkSpeedCard(stats.netDownKbps, stats.netUpKbps)
+        }
         if (showDisk) {
-            MetricBarCard(
-                title = "Primary Disk (C:)",
-                subtitle = String.format("%.0f / %.0f GB", stats.diskUsedGb, stats.diskTotalGb),
-                valueLabel = "${stats.diskPercent.toInt()}%",
-                detail = "",
-                percent = stats.diskPercent
-            )
+            TonalCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Storage Disks", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    if (stats.disks.isNotEmpty()) {
+                        Box {
+                            OutlinedButton(
+                                onClick = { diskMenuExpanded = true },
+                                modifier = Modifier.height(38.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp)
+                            ) {
+                                Text(
+                                    activeDisk?.mount?.trimEnd('\\') ?: "Select Disk",
+                                    fontSize = 12.5.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Icon(Icons.Outlined.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            DropdownMenu(
+                                expanded = diskMenuExpanded,
+                                onDismissRequest = { diskMenuExpanded = false },
+                                modifier = Modifier.background(OneColors.SurfaceHigh)
+                            ) {
+                                stats.disks.forEach { disk ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "${disk.name} — ${String.format("%.0f/%.0f GB", disk.usedGb, disk.totalGb)} (${disk.percent.toInt()}%)",
+                                                color = OneColors.TextPrimary,
+                                                fontSize = 13.sp
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedDiskMount = disk.mount
+                                            prefs.edit().putString("selected_disk", disk.mount).apply()
+                                            diskMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val dUsed = activeDisk?.usedGb ?: stats.diskUsedGb
+                val dTotal = activeDisk?.totalGb ?: stats.diskTotalGb
+                val dPct = activeDisk?.percent ?: stats.diskPercent
+                val dName = activeDisk?.name ?: "Primary Disk (C:)"
+                val animDisk by animateFloatAsState((dPct / 100f).coerceIn(0f, 1f), tween(250), label = "disk")
+                val dColor = loadColorForPercent(dPct)
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(dName, fontSize = 12.5.sp, color = OneColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(
+                        "${String.format("%.0f / %.0f GB", dUsed, dTotal)} (${dPct.toInt()}%)",
+                        fontSize = 12.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = dColor
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { animDisk },
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                    color = dColor,
+                    trackColor = OneColors.Canvas,
+                )
+            }
         }
         if (showTemp) {
             TonalCard {
@@ -220,6 +324,51 @@ fun StatsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     TempBadge("CPU Temp", stats.cpuTempC, Modifier.weight(1f))
                     TempBadge("GPU Temp", stats.gpuTempC, Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NetworkSpeedCard(downKbps: Float, upKbps: Float) {
+    TonalCard {
+        Text("Network Speed", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Canvas,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Download ↓", fontSize = 12.sp, color = OneColors.TextMuted)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        formatSpeed(downKbps),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.Accent
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Canvas,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Upload ↑", fontSize = 12.sp, color = OneColors.TextMuted)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        formatSpeed(upKbps),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.TextPrimary
+                    )
                 }
             }
         }
@@ -266,7 +415,7 @@ private fun TempBadge(label: String, tempC: Float?, modifier: Modifier = Modifie
             Spacer(Modifier.height(4.dp))
             Text(
                 text = tempC?.let { "${it.toInt()}°C" } ?: "—",
-                fontSize = 22.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
                 color = tempC?.let { tempColor(it) } ?: OneColors.TextMuted
@@ -277,9 +426,16 @@ private fun TempBadge(label: String, tempC: Float?, modifier: Modifier = Modifie
 
 private data class PieMetric(val label: String, val percent: Float, val sublabel: String)
 
+/**
+ * Dedicated Portrait Desk Dock:
+ * - Hero Row: Large CPU & GPU Donut/Pie Charts
+ * - Secondary Row: Compact RAM, VRAM & Selected Disk Donut/Pie Charts
+ * - Live Network Download/Upload Throughput + Temperatures Strip
+ */
 @Composable
-private fun FullscreenPieStatsView(
+private fun PortraitDockView(
     stats: SystemStats,
+    activeDisk: DiskStatItem?,
     connected: Boolean,
     showCpu: Boolean,
     showRam: Boolean,
@@ -287,83 +443,121 @@ private fun FullscreenPieStatsView(
     showVram: Boolean,
     showTemp: Boolean,
     showDisk: Boolean,
+    showNet: Boolean,
     onExitFullscreen: () -> Unit,
 ) {
-    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val columns = if (isLandscape) 3 else 2
-
-    val pies = buildList {
+    val heroMetrics = buildList {
         if (showCpu) add(PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-        if (showRam) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0f GB", stats.ramUsedGb, stats.ramTotalGb)))
         if (showGpu) add(PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-        if (showVram) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb} MB"))
-        if (showDisk) add(PieMetric("Disk C:", stats.diskPercent, String.format("%.0f/%.0f GB", stats.diskUsedGb, stats.diskTotalGb)))
+    }
+    val secondaryMetrics = buildList {
+        if (showRam) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
+        if (showVram) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M"))
+        if (showDisk) {
+            val mount = activeDisk?.mount?.trimEnd('\\') ?: "C:"
+            val u = activeDisk?.usedGb ?: stats.diskUsedGb
+            val t = activeDisk?.totalGb ?: stats.diskTotalGb
+            val p = activeDisk?.percent ?: stats.diskPercent
+            add(PieMetric("Disk $mount", p, String.format("%.0f/%.0fG", u, t)))
+        }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(OneColors.Canvas)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(16.dp)
+            .padding(horizontal = 16.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+        // Minimal Dock Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(if (connected) OneColors.Success else OneColors.Warning)
+                )
+                Text("OneControll Dock", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
+            }
+            FilledTonalButton(
+                onClick = onExitFullscreen,
+                shape = CircleShape,
+                modifier = Modifier.height(36.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp)
             ) {
-                Column {
-                    Text("OneControll Telemetry", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
-                    Text(if (connected) "Live PC Monitor" else "Disconnected", fontSize = 12.sp, color = if (connected) OneColors.Accent else OneColors.Warning)
-                }
-                FilledTonalButton(
-                    onClick = onExitFullscreen,
-                    shape = CircleShape,
-                    modifier = Modifier.height(40.dp)
-                ) {
-                    Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Exit", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Exit", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Hero Row: Large CPU & GPU Pie Charts
+        if (heroMetrics.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                heroMetrics.forEach { item ->
+                    PieChartTile(
+                        metric = item,
+                        ringSize = 122.dp,
+                        strokeWidth = 14.dp,
+                        valueFontSize = 24,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
+        }
 
-            // Responsive Pie / Donut Chart Grid
-            pies.chunked(columns).forEach { rowItems ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    rowItems.forEach { item ->
-                        PieChartTile(item, Modifier.weight(1f))
-                    }
-                    repeat(columns - rowItems.size) {
-                        Spacer(Modifier.weight(1f))
-                    }
+        // Secondary Row: Compact RAM, VRAM & Disk Pie Charts
+        if (secondaryMetrics.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                secondaryMetrics.forEach { item ->
+                    PieChartTile(
+                        metric = item,
+                        ringSize = 84.dp,
+                        strokeWidth = 10.dp,
+                        valueFontSize = 17,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
+        }
 
-            if (showTemp) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                    TempBadge("CPU Temp", stats.cpuTempC, Modifier.weight(1f))
-                    TempBadge("GPU Temp", stats.gpuTempC, Modifier.weight(1f))
-                }
+        // Live Network Throughput Strip
+        if (showNet) {
+            NetworkSpeedCard(stats.netDownKbps, stats.netUpKbps)
+        }
+
+        // Temperatures Strip
+        if (showTemp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                TempBadge("CPU Temp", stats.cpuTempC, Modifier.weight(1f))
+                TempBadge("GPU Temp", stats.gpuTempC, Modifier.weight(1f))
             }
         }
     }
 }
 
 @Composable
-private fun PieChartTile(metric: PieMetric, modifier: Modifier = Modifier) {
+private fun PieChartTile(
+    metric: PieMetric,
+    ringSize: Dp,
+    strokeWidth: Dp,
+    valueFontSize: Int,
+    modifier: Modifier = Modifier,
+) {
     val sweep by animateFloatAsState(
         targetValue = (metric.percent.coerceIn(0f, 100f) / 100f) * 360f,
-        animationSpec = tween(280),
+        animationSpec = tween(260),
         label = metric.label
     )
     val sliceColor = loadColorForPercent(metric.percent)
@@ -375,19 +569,18 @@ private fun PieChartTile(metric: PieMetric, modifier: Modifier = Modifier) {
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(metric.label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            Text(metric.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1)
 
-            Box(modifier = Modifier.size(112.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.size(ringSize), contentAlignment = Alignment.Center) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokeW = 14.dp.toPx()
-                    val pad = strokeW / 2f
-                    val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                    val sw = strokeWidth.toPx()
+                    val pad = sw / 2f
+                    val arcSize = Size(size.width - sw, size.height - sw)
                     val topLeft = Offset(pad, pad)
-                    // Background track ring
                     drawArc(
                         color = OneColors.Canvas,
                         startAngle = 0f,
@@ -395,9 +588,8 @@ private fun PieChartTile(metric: PieMetric, modifier: Modifier = Modifier) {
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
-                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        style = Stroke(width = sw, cap = StrokeCap.Round)
                     )
-                    // Active pie/donut slice
                     drawArc(
                         color = sliceColor,
                         startAngle = -90f,
@@ -405,12 +597,12 @@ private fun PieChartTile(metric: PieMetric, modifier: Modifier = Modifier) {
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
-                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        style = Stroke(width = sw, cap = StrokeCap.Round)
                     )
                 }
                 Text(
                     text = "${metric.percent.toInt()}%",
-                    fontSize = 22.sp,
+                    fontSize = valueFontSize.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                     color = OneColors.TextPrimary
@@ -419,7 +611,7 @@ private fun PieChartTile(metric: PieMetric, modifier: Modifier = Modifier) {
 
             Text(
                 text = metric.sublabel,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
                 color = OneColors.TextSecondary,
                 maxLines = 1,

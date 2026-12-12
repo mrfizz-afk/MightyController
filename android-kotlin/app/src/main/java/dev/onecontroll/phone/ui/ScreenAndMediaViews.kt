@@ -49,9 +49,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import dev.onecontroll.phone.media.CameraFrameEncoder
 import dev.onecontroll.phone.media.PhoneMicStreamer
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.service.OneControllSession
 import dev.onecontroll.phone.theme.OneColors
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -368,19 +368,18 @@ fun ScreenScreen(client: OneControllClient) {
 @Composable
 fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val connected by client.connected.collectAsState()
     val micActive by micStreamer.active.collectAsState()
     val micMuted by micStreamer.muted.collectAsState()
     val micLevel by micStreamer.level.collectAsState()
 
-    var cameraActive by remember { mutableStateOf(false) }
-    var useFrontCamera by remember { mutableStateOf(false) }
-    var torchEnabled by remember { mutableStateOf(false) }
-    var linearZoom by remember { mutableFloatStateOf(0f) }
-    var camResHeight by remember { mutableIntStateOf(480) } // 480 (lowest latency), 720, 1080
-    var camFps by remember { mutableIntStateOf(20) }
-    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    // Backed by OneControllSession + OneControllService so camera & mic NEVER stop on tab switch or background!
+    val cameraActive by OneControllSession.cameraActive.collectAsState()
+    val useFrontCamera by OneControllSession.useFrontCamera.collectAsState()
+    val torchEnabled by OneControllSession.torchEnabled.collectAsState()
+    val linearZoom by OneControllSession.linearZoom.collectAsState()
+    val camResHeight by OneControllSession.camResHeight.collectAsState()
+    val camFps by OneControllSession.camFps.collectAsState()
 
     var hasMicPerm by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
@@ -391,22 +390,17 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
 
     val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasMicPerm = granted
-        if (granted && connected) micStreamer.start()
+        if (granted && connected) OneControllSession.startMic(context)
     }
     val camPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCamPerm = granted
-        if (granted && connected) {
-            cameraActive = true
-            client.setPhoneCamera(true)
-        }
+        if (granted && connected) OneControllSession.startCamera(context)
     }
 
+    // Detach ONLY the local PreviewView when leaving the tab — camera keeps streaming in the background service!
     DisposableEffect(Unit) {
         onDispose {
-            if (cameraActive) {
-                cameraActive = false
-                client.setPhoneCamera(false)
-            }
+            OneControllSession.attachPreview(null)
         }
     }
 
@@ -417,7 +411,7 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Phone Microphone Card (with hardware Echo Canceler + Noise Suppression)
+        // Phone Microphone Card
         TonalCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -426,16 +420,20 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Phone Microphone", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                    Text("48 kHz + Echo Cancel & Noise Suppression", fontSize = 12.sp, color = OneColors.TextSecondary)
+                    Text(
+                        if (micActive) "Streaming in background until stopped" else "48 kHz + Echo Cancel & Noise Suppression",
+                        fontSize = 12.sp,
+                        color = if (micActive) OneColors.Accent else OneColors.TextSecondary
+                    )
                 }
                 Button(
                     onClick = {
                         if (micActive) {
-                            micStreamer.stop()
+                            OneControllSession.stopMic(context)
                         } else if (!hasMicPerm) {
                             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         } else {
-                            micStreamer.start()
+                            OneControllSession.startMic(context)
                         }
                     },
                     enabled = connected,
@@ -456,12 +454,6 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 trackColor = OneColors.Canvas,
             )
 
-            Text(
-                "Tip: To avoid echo, keep PC speaker output muted and route OneControll PC to VB-Cable Input for Discord/Messenger.",
-                fontSize = 11.5.sp,
-                color = OneColors.TextMuted
-            )
-
             if (micActive) {
                 OutlinedButton(
                     onClick = { micStreamer.setMuted(!micMuted) },
@@ -473,7 +465,7 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
             }
         }
 
-        // Pro Phone Camera Card (Discord / Messenger / OBS Virtual Camera Ready)
+        // Pro Phone Camera Card (Background Foreground-Service Powered!)
         TonalCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -482,20 +474,20 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Phone Camera", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                    Text("Discord / Messenger / OBS Webcam", fontSize = 12.sp, color = OneColors.TextSecondary)
+                    Text(
+                        if (cameraActive) "Live in background until stopped" else "Discord / Messenger Native Webcam",
+                        fontSize = 12.sp,
+                        color = if (cameraActive) OneColors.Accent else OneColors.TextSecondary
+                    )
                 }
                 Button(
                     onClick = {
                         if (cameraActive) {
-                            cameraActive = false
-                            torchEnabled = false
-                            boundCamera = null
-                            client.setPhoneCamera(false)
+                            OneControllSession.stopCamera(context)
                         } else if (!hasCamPerm) {
                             camPermLauncher.launch(Manifest.permission.CAMERA)
                         } else {
-                            cameraActive = true
-                            client.setPhoneCamera(true)
+                            OneControllSession.startCamera(context)
                         }
                     },
                     enabled = connected,
@@ -511,75 +503,33 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
 
             // Camera Resolution & FPS controls
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                FilterChip(selected = camResHeight == 480, onClick = { camResHeight = 480 }, label = { Text("480p") })
-                FilterChip(selected = camResHeight == 720, onClick = { camResHeight = 720 }, label = { Text("720p") })
-                FilterChip(selected = camResHeight == 1080, onClick = { camResHeight = 1080 }, label = { Text("1080p") })
+                FilterChip(selected = camResHeight == 480, onClick = { OneControllSession.setCamResolution(480) }, label = { Text("480p") })
+                FilterChip(selected = camResHeight == 720, onClick = { OneControllSession.setCamResolution(720) }, label = { Text("720p") })
+                FilterChip(selected = camResHeight == 1080, onClick = { OneControllSession.setCamResolution(1080) }, label = { Text("1080p") })
                 Spacer(Modifier.weight(1f))
                 FilterChip(
                     selected = camFps == 30,
-                    onClick = { camFps = if (camFps == 30) 15 else 30 },
+                    onClick = { OneControllSession.setCamFps(if (camFps == 30) 15 else 30) },
                     label = { Text("${camFps} FPS") }
                 )
             }
 
             if (cameraActive && hasCamPerm) {
-                val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-                DisposableEffect(Unit) { onDispose { cameraExecutor.shutdown() } }
-
-                val targetSize = when (camResHeight) {
-                    480 -> Size(640, 480)
-                    1080 -> Size(1920, 1080)
-                    else -> Size(1280, 720)
-                }
-
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(260.dp)
+                        .height(250.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(OneColors.Canvas)
                 ) {
-                    key(useFrontCamera, camResHeight) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                val previewView = PreviewView(ctx)
-                                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                                cameraProviderFuture.addListener({
-                                    val provider = cameraProviderFuture.get()
-                                    val preview = Preview.Builder().build().also {
-                                        it.surfaceProvider = previewView.surfaceProvider
-                                    }
-                                    @Suppress("DEPRECATION")
-                                    val analysis = ImageAnalysis.Builder()
-                                        .setTargetResolution(targetSize)
-                                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                        .build()
-                                        .also { ia ->
-                                            ia.setAnalyzer(cameraExecutor) { image ->
-                                                CameraFrameEncoder.encodeAndSend(
-                                                    image,
-                                                    client,
-                                                    targetFps = camFps,
-                                                    jpegQuality = if (camResHeight >= 1080) 48 else 55
-                                                )
-                                            }
-                                        }
-                                    val selector = if (useFrontCamera) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-                                    runCatching {
-                                        provider.unbindAll()
-                                        val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
-                                        boundCamera = cam
-                                        cam.cameraControl.setLinearZoom(linearZoom)
-                                        if (!useFrontCamera) {
-                                            cam.cameraControl.enableTorch(torchEnabled)
-                                        }
-                                    }
-                                }, ContextCompat.getMainExecutor(ctx))
-                                previewView
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            PreviewView(ctx).also { pv ->
+                                OneControllSession.attachPreview(pv.surfaceProvider)
                             }
-                        )
-                    }
+                        }
+                    )
                 }
 
                 // Zoom Slider
@@ -587,10 +537,7 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                     Text("Zoom", fontSize = 12.sp, color = OneColors.TextSecondary)
                     Slider(
                         value = linearZoom,
-                        onValueChange = { z ->
-                            linearZoom = z
-                            boundCamera?.cameraControl?.setLinearZoom(z)
-                        },
+                        onValueChange = { OneControllSession.setZoom(it) },
                         modifier = Modifier.weight(1f)
                     )
                     Text("${String.format("%.1f", 1f + linearZoom * 3f)}×", fontSize = 12.sp, color = OneColors.Accent)
@@ -599,19 +546,13 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 // Front/Rear + Flashlight controls
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = {
-                            useFrontCamera = !useFrontCamera
-                            if (useFrontCamera) torchEnabled = false
-                        },
+                        onClick = { OneControllSession.setFrontCamera(!useFrontCamera) },
                         modifier = Modifier.weight(1f).height(44.dp)
                     ) {
                         Text(if (useFrontCamera) "Rear Cam" else "Front Cam")
                     }
                     OutlinedButton(
-                        onClick = {
-                            torchEnabled = !torchEnabled
-                            boundCamera?.cameraControl?.enableTorch(torchEnabled)
-                        },
+                        onClick = { OneControllSession.setTorch(!torchEnabled) },
                         enabled = !useFrontCamera,
                         modifier = Modifier.weight(1f).height(44.dp),
                         border = BorderStroke(1.dp, if (torchEnabled) OneColors.AccentBorder else OneColors.BorderStrong)
@@ -621,7 +562,7 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 }
             } else {
                 Text(
-                    "Use in Discord / Messenger: Start Camera here, open OBS Studio on PC → Add Browser Source (http://127.0.0.1:7878/camera) → Start Virtual Camera → select OBS Virtual Camera in Discord/Messenger.",
+                    "Camera runs in a foreground service so you can switch tabs or minimize OneControll without interrupting Discord/Messenger.",
                     fontSize = 12.sp,
                     color = OneColors.TextMuted
                 )

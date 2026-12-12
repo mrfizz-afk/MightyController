@@ -50,6 +50,14 @@ data class SavedPc(val pcName: String, val ip: String, val port: Int, val token:
 data class RemoteCommand(val id: String, val name: String, val description: String, val destructive: Boolean)
 data class RemoteFile(val name: String, val sizeBytes: Long)
 data class TransferProgress(val filename: String, val direction: String, val progress: Float, val active: Boolean)
+data class DiskStatItem(
+    val mount: String,
+    val name: String,
+    val usedGb: Float,
+    val totalGb: Float,
+    val percent: Float,
+)
+
 data class SystemStats(
     val cpuName: String = "CPU",
     val cpuPercent: Float = 0f,
@@ -66,6 +74,9 @@ data class SystemStats(
     val diskUsedGb: Float = 0f,
     val diskTotalGb: Float = 0f,
     val diskPercent: Float = 0f,
+    val disks: List<DiskStatItem> = emptyList(),
+    val netDownKbps: Float = 0f,
+    val netUpKbps: Float = 0f,
 )
 
 class OneControllClient(private val context: Context) {
@@ -300,6 +311,22 @@ class OneControllClient(private val context: Context) {
                             _toasts.tryEmit(json.optString("message", "PC error"))
                         }
                         "system_stats" -> {
+                            val diskList = mutableListOf<DiskStatItem>()
+                            val dArr = json.optJSONArray("disks")
+                            if (dArr != null) {
+                                for (i in 0 until dArr.length()) {
+                                    val d = dArr.getJSONObject(i)
+                                    diskList.add(
+                                        DiskStatItem(
+                                            mount = d.optString("mount", ""),
+                                            name = d.optString("name", "Disk"),
+                                            usedGb = d.optDouble("used_gb", 0.0).toFloat(),
+                                            totalGb = d.optDouble("total_gb", 0.0).toFloat(),
+                                            percent = d.optDouble("percent", 0.0).toFloat(),
+                                        )
+                                    )
+                                }
+                            }
                             _systemStats.value = SystemStats(
                                 cpuName = json.optString("cpu_name", "CPU"),
                                 cpuPercent = json.optDouble("cpu_percent", 0.0).toFloat(),
@@ -316,6 +343,9 @@ class OneControllClient(private val context: Context) {
                                 diskUsedGb = json.optDouble("disk_used_gb", 0.0).toFloat(),
                                 diskTotalGb = json.optDouble("disk_total_gb", 0.0).toFloat(),
                                 diskPercent = json.optDouble("disk_percent", 0.0).toFloat(),
+                                disks = diskList,
+                                netDownKbps = json.optDouble("net_down_kbps", 0.0).toFloat(),
+                                netUpKbps = json.optDouble("net_up_kbps", 0.0).toFloat(),
                             )
                         }
                     }

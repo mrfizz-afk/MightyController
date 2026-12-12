@@ -31,9 +31,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.onecontroll.phone.media.PhoneMicStreamer
 import dev.onecontroll.phone.net.DiscoveredPc
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.service.OneControllSession
 import dev.onecontroll.phone.theme.OneColors
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -54,22 +54,22 @@ enum class PhoneTab(val label: String) {
 fun OneControllApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val client = remember { OneControllClient(context.applicationContext) }
-    val micStreamer = remember { PhoneMicStreamer(client, scope) }
+    val client = remember { OneControllSession.client(context) }
+    val micStreamer = remember { OneControllSession.mic(context) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val connected by client.connected.collectAsState()
     val pcName by client.pcName.collectAsState()
-    var activeTab by remember { mutableStateOf(PhoneTab.Connect) }
+    var activeTab by remember { mutableStateOf(if (connected) PhoneTab.Touchpad else PhoneTab.Connect) }
     var statsFullscreen by remember { mutableStateOf(false) }
 
-    // Auto-switch to Touchpad on fresh connection
+    // Keep foreground service running whenever connected so everything stays alive in background
     LaunchedEffect(connected) {
-        if (connected && activeTab == PhoneTab.Connect) {
-            activeTab = PhoneTab.Touchpad
-        }
-        if (!connected) {
-            micStreamer.stop()
+        if (connected) {
+            OneControllSession.ensureForegroundService(context)
+            if (activeTab == PhoneTab.Connect) {
+                activeTab = PhoneTab.Touchpad
+            }
         }
     }
 
@@ -84,13 +84,6 @@ fun OneControllApp() {
         client.clipboardFromPc.collect { clipText ->
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("OneControll", clipText))
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            micStreamer.stop()
-            client.disconnect()
         }
     }
 
@@ -271,13 +264,14 @@ fun ConnectScreen(client: OneControllClient) {
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         if (connected) {
+            val ctx = LocalContext.current
             OutlinedButton(
-                onClick = { client.disconnect() },
+                onClick = { OneControllSession.disconnectAll(ctx) },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = OneColors.Danger),
                 border = BorderStroke(1.dp, OneColors.DangerBorder)
             ) {
-                Text("Disconnect from PC", fontWeight = FontWeight.SemiBold)
+                Text("Disconnect & Stop All", fontWeight = FontWeight.SemiBold)
             }
         }
 
