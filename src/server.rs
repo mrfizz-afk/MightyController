@@ -1,6 +1,7 @@
 use crate::audio_vol;
 use crate::commands;
 use crate::config::{AppConfig, SavedCommand, TrustedDevice};
+use crate::desktop2;
 use crate::input::{self, InputController};
 use crate::media::MediaReceiver;
 use crate::pairing;
@@ -10,6 +11,7 @@ use crate::protocol::{
 };
 use crate::screen::ScreenStreamer;
 use crate::stats::StatsMonitor;
+use crate::vdisplay::VirtualDisplayManager;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
@@ -57,6 +59,8 @@ pub struct HostState {
     pub screen: ScreenStreamer,
     pub media: MediaReceiver,
     pub stats: StatsMonitor,
+    pub vdisplay: VirtualDisplayManager,
+    pub desktop2_isolated_input: std::sync::atomic::AtomicBool,
     pub clipboard_tx: broadcast::Sender<String>,
     pub server_running: std::sync::atomic::AtomicBool,
     pub ui_notify: Arc<dyn Fn() + Send + Sync>,
@@ -257,6 +261,16 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
         let _ = sender.send(Message::Text(json.into())).await;
     }
 
+    let d2_status = ServerMessage::Desktop2Status {
+        driver_installed: state.vdisplay.is_driver_installed(),
+        virtual_active: state.vdisplay.is_active(),
+        monitor_count: ScreenStreamer::monitor_count(),
+        isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
+    };
+    if let Ok(json) = serde_json::to_string(&d2_status) {
+        let _ = sender.send(Message::Text(json.into())).await;
+    }
+
     let mut clipboard_rx = state.clipboard_tx.subscribe();
     let mut frame_rx = state.screen.frame_rx.clone();
     let mut stats_rx = state.stats.stats_rx.clone();
@@ -371,7 +385,10 @@ fn handle_client_message(
         ClientMessage::MouseMoveAbs { x, y } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                if let Some(ctrl) = input_ctrl.as_mut() {
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                if mon >= 1 && isolated {
+                    desktop2::isolated_move(x, y);
+                } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
                 }
             }
@@ -393,7 +410,10 @@ fn handle_client_message(
         } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                if let Some(ctrl) = input_ctrl.as_mut() {
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                if mon >= 1 && isolated {
+                    desktop2::isolated_tap(x, y, &button, double);
+                } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_click(&button, double);
                 }
@@ -419,7 +439,10 @@ fn handle_client_message(
         ClientMessage::MouseDownAbs { x, y, button } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                if let Some(ctrl) = input_ctrl.as_mut() {
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                if mon >= 1 && isolated {
+                    desktop2::isolated_down(x, y, &button);
+                } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_down(&button);
                 }
@@ -429,7 +452,10 @@ fn handle_client_message(
         ClientMessage::MouseUpAbs { x, y, button } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                if let Some(ctrl) = input_ctrl.as_mut() {
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                if mon >= 1 && isolated {
+                    desktop2::isolated_up(x, y, &button);
+                } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_up(&button);
                 }
@@ -438,7 +464,12 @@ fn handle_client_message(
         }
         ClientMessage::MouseScroll { dx, dy } => {
             if perms.allow_mouse {
-                if let Some(ctrl) = input_ctrl.as_mut() {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 && isolated {
+                    desktop2::isolated_scroll(dy);
+                } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.mouse_scroll(dx, dy);
                 }
             }
@@ -446,6 +477,12 @@ fn handle_client_message(
         }
         ClientMessage::KeyText { text } => {
             if perms.allow_keyboard {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 && isolated && desktop2::isolated_type_text(&text) {
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.type_text(&text);
                 }
@@ -454,6 +491,12 @@ fn handle_client_message(
         }
         ClientMessage::KeyPress { key } => {
             if perms.allow_keyboard {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 && isolated && desktop2::isolated_key_press(&key) {
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.press_key(&key);
                 }
@@ -573,27 +616,123 @@ fn handle_client_message(
             Some(ServerMessage::Volume { level: vol, muted })
         }
         ClientMessage::SetupVirtualDisplay => {
-            let _ = std::process::Command::new("DisplaySwitch.exe")
-                .arg("/extend")
-                .spawn();
-            let count = ScreenStreamer::monitor_count();
-            if count >= 2 {
-                Some(ServerMessage::CommandResult {
-                    command_id: "display".into(),
-                    ok: true,
-                    message: format!("Extended desktop active ({} displays detected).", count),
-                })
+            match state.vdisplay.enable() {
+                Ok(count) => {
+                    if count >= 2 {
+                        state.screen.monitor_index.store(1, Ordering::Relaxed);
+                        state.screen.force_refresh.store(true, Ordering::Relaxed);
+                    }
+                    state.log_activity("Display", format!("Desktop 2 virtual display enabled ({} monitors)", count));
+                    Some(ServerMessage::Desktop2Status {
+                        driver_installed: true,
+                        virtual_active: state.vdisplay.is_active(),
+                        monitor_count: count,
+                        isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
+                    })
+                }
+                Err(e) => {
+                    state.log_activity("Display", format!("Desktop 2 error: {}", e));
+                    Some(ServerMessage::CommandResult {
+                        command_id: "display".into(),
+                        ok: false,
+                        message: e,
+                    })
+                }
+            }
+        }
+        ClientMessage::SetDesktop2 { enabled } => {
+            if enabled {
+                match state.vdisplay.enable() {
+                    Ok(count) => {
+                        if count >= 2 {
+                            state.screen.monitor_index.store(1, Ordering::Relaxed);
+                            state.screen.force_refresh.store(true, Ordering::Relaxed);
+                        }
+                        state.log_activity("Display", format!("Desktop 2 enabled ({} displays active)", count));
+                        Some(ServerMessage::Desktop2Status {
+                            driver_installed: true,
+                            virtual_active: state.vdisplay.is_active(),
+                            monitor_count: count,
+                            isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
+                        })
+                    }
+                    Err(e) => {
+                        state.log_activity("Display", format!("Desktop 2 failed: {}", e));
+                        Some(ServerMessage::Error { message: e })
+                    }
+                }
             } else {
-                // Open Windows Display Settings / Virtual Display info
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "ms-settings:display"])
-                    .spawn();
-                Some(ServerMessage::CommandResult {
-                    command_id: "display".into(),
-                    ok: false,
-                    message: "Only 1 monitor found. Install Virtual Display Driver (IddSampleDriver / VDD) on PC for a software 2nd monitor.".into(),
+                state.screen.monitor_index.store(0, Ordering::Relaxed);
+                let count = state.vdisplay.disable();
+                state.screen.force_refresh.store(true, Ordering::Relaxed);
+                state.log_activity("Display", "Desktop 2 virtual display disabled");
+                Some(ServerMessage::Desktop2Status {
+                    driver_installed: state.vdisplay.is_driver_installed(),
+                    virtual_active: false,
+                    monitor_count: count,
+                    isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
                 })
             }
+        }
+        ClientMessage::SetDesktop2InputMode { isolated } => {
+            state.desktop2_isolated_input.store(isolated, Ordering::Relaxed);
+            state.log_activity(
+                "Display",
+                if isolated {
+                    "Desktop 2 input: Isolated (no interference with main monitor)"
+                } else {
+                    "Desktop 2 input: Shared PC cursor"
+                },
+            );
+            Some(ServerMessage::Desktop2Status {
+                driver_installed: state.vdisplay.is_driver_installed(),
+                virtual_active: state.vdisplay.is_active(),
+                monitor_count: ScreenStreamer::monitor_count(),
+                isolated_input: isolated,
+            })
+        }
+        ClientMessage::RequestDesktop2Status => Some(ServerMessage::Desktop2Status {
+            driver_installed: state.vdisplay.is_driver_installed(),
+            virtual_active: state.vdisplay.is_active(),
+            monitor_count: ScreenStreamer::monitor_count(),
+            isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
+        }),
+        ClientMessage::RequestWindows => Some(ServerMessage::Windows {
+            windows: desktop2::list_windows(),
+        }),
+        ClientMessage::MoveWindow {
+            hwnd,
+            monitor_index,
+        } => {
+            match desktop2::move_window_to_monitor(hwnd, monitor_index) {
+                Ok(msg) => state.log_activity("Display", msg),
+                Err(e) => return Some(ServerMessage::Error { message: e }),
+            }
+            Some(ServerMessage::Windows {
+                windows: desktop2::list_windows(),
+            })
+        }
+        ClientMessage::LaunchOnDesktop2 { command } => {
+            match desktop2::launch_on_desktop2(&command) {
+                Ok(msg) => {
+                    state.log_activity("Display", msg.clone());
+                    Some(ServerMessage::CommandResult {
+                        command_id: "launch_d2".into(),
+                        ok: true,
+                        message: msg,
+                    })
+                }
+                Err(e) => Some(ServerMessage::Error { message: e }),
+            }
+        }
+        ClientMessage::InstallVirtualDisplay => {
+            VirtualDisplayManager::install_driver_async();
+            state.log_activity("Display", "Installing Parsec Virtual Display Driver via winget...");
+            Some(ServerMessage::CommandResult {
+                command_id: "install_vdd".into(),
+                ok: true,
+                message: "Installing Virtual Display Driver on PC (may prompt UAC)...".into(),
+            })
         }
         ClientMessage::RunCommand { command_id } => {
             let cmd = state

@@ -4,6 +4,7 @@
 mod audio_vol;
 mod commands;
 mod config;
+mod desktop2;
 mod input;
 mod media;
 mod pairing;
@@ -12,6 +13,7 @@ mod screen;
 mod server;
 mod stats;
 mod vcam;
+mod vdisplay;
 
 use config::{AppConfig, SavedCommand};
 use media::MediaReceiver;
@@ -176,6 +178,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         screen: screen_streamer,
         media: MediaReceiver::new(camera_preview_notify),
         stats: StatsMonitor::new(),
+        vdisplay: vdisplay::VirtualDisplayManager::new(),
+        desktop2_isolated_input: AtomicBool::new(true),
         clipboard_tx,
         server_running: AtomicBool::new(false),
         ui_notify,

@@ -1,3 +1,4 @@
+use crate::desktop2::WindowInfo;
 use serde::{Deserialize, Serialize};
 
 /// Binary WebSocket frame type prefixes (1-byte header):
@@ -44,6 +45,13 @@ pub enum ClientMessage {
     SetVolume { level: u8 },
     RequestVolume,
     SetupVirtualDisplay,
+    SetDesktop2 { enabled: bool },
+    SetDesktop2InputMode { isolated: bool },
+    RequestDesktop2Status,
+    RequestWindows,
+    MoveWindow { hwnd: u64, monitor_index: u32 },
+    LaunchOnDesktop2 { command: String },
+    InstallVirtualDisplay,
     SetClipboard { text: String },
     RequestClipboard,
     RequestCommands,
@@ -69,6 +77,13 @@ pub enum ServerMessage {
     Commands { commands: Vec<PublicCommand> },
     CommandResult { command_id: String, ok: bool, message: String },
     Volume { level: u8, muted: bool },
+    Desktop2Status {
+        driver_installed: bool,
+        virtual_active: bool,
+        monitor_count: u32,
+        isolated_input: bool,
+    },
+    Windows { windows: Vec<WindowInfo> },
     SystemStats(SystemStatsPayload),
     Error { message: String },
 }

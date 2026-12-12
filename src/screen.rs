@@ -13,6 +13,8 @@ pub struct ScreenStreamer {
     pub max_width: Arc<AtomicU32>,
     /// 0 = Primary Monitor (Mirror), 1+ = 2nd / Extended Monitor
     pub monitor_index: Arc<AtomicU32>,
+    /// Set to true when monitors are added/removed so the capture loop re-enumerates immediately.
+    pub force_refresh: Arc<AtomicBool>,
     /// `watch` channel always holds ONLY the newest frame—zero queue buildup!
     pub frame_tx: watch::Sender<Arc<Vec<u8>>>,
     pub frame_rx: watch::Receiver<Arc<Vec<u8>>>,
@@ -27,6 +29,7 @@ impl ScreenStreamer {
             quality: Arc::new(AtomicU8::new(initial_quality.clamp(25, 95))),
             max_width: Arc::new(AtomicU32::new(960)),
             monitor_index: Arc::new(AtomicU32::new(0)),
+            force_refresh: Arc::new(AtomicBool::new(false)),
             frame_tx,
             frame_rx,
         }
@@ -74,6 +77,7 @@ impl ScreenStreamer {
         let quality = self.quality.clone();
         let max_width = self.max_width.clone();
         let monitor_index = self.monitor_index.clone();
+        let force_refresh = self.force_refresh.clone();
         let frame_tx = self.frame_tx.clone();
 
         std::thread::spawn(move || {
@@ -94,7 +98,8 @@ impl ScreenStreamer {
                 }
 
                 let wanted_idx = monitor_index.load(Ordering::Relaxed);
-                if cached_monitor.is_none() || cached_idx != wanted_idx {
+                let refresh_now = force_refresh.swap(false, Ordering::Relaxed);
+                if cached_monitor.is_none() || cached_idx != wanted_idx || refresh_now {
                     let monitors = Self::ordered_monitors();
                     cached_monitor = monitors
                         .into_iter()
