@@ -11,6 +11,8 @@ pub struct ScreenStreamer {
     pub fps: Arc<AtomicU32>,
     pub quality: Arc<AtomicU8>,
     pub max_width: Arc<AtomicU32>,
+    /// 0 = Primary Monitor (Mirror), 1+ = 2nd / Extended Monitor
+    pub monitor_index: Arc<AtomicU32>,
     /// `watch` channel always holds ONLY the newest frame—zero queue buildup!
     pub frame_tx: watch::Sender<Arc<Vec<u8>>>,
     pub frame_rx: watch::Receiver<Arc<Vec<u8>>>,
@@ -24,9 +26,29 @@ impl ScreenStreamer {
             fps: Arc::new(AtomicU32::new(initial_fps.clamp(5, 60))),
             quality: Arc::new(AtomicU8::new(initial_quality.clamp(25, 95))),
             max_width: Arc::new(AtomicU32::new(960)),
+            monitor_index: Arc::new(AtomicU32::new(0)),
             frame_tx,
             frame_rx,
         }
+    }
+
+    pub fn ordered_monitors() -> Vec<xcap::Monitor> {
+        let mut list = xcap::Monitor::all().unwrap_or_default();
+        // Ensure Primary monitor is always index 0, and secondary/extended monitors are index 1+
+        list.sort_by_key(|m| if m.is_primary() { 0 } else { 1 });
+        list
+    }
+
+    pub fn monitor_count() -> u32 {
+        Self::ordered_monitors().len().max(1) as u32
+    }
+
+    pub fn monitor_bounds(index: u32) -> (i32, i32, i32, i32) {
+        let monitors = Self::ordered_monitors();
+        if let Some(m) = monitors.get(index as usize).or_else(|| monitors.first()) {
+            return (m.x(), m.y(), m.width() as i32, m.height() as i32);
+        }
+        (0, 0, 1920, 1080)
     }
 
     pub fn primary_monitor_label() -> String {
@@ -51,10 +73,12 @@ impl ScreenStreamer {
         let fps = self.fps.clone();
         let quality = self.quality.clone();
         let max_width = self.max_width.clone();
+        let monitor_index = self.monitor_index.clone();
         let frame_tx = self.frame_tx.clone();
 
         std::thread::spawn(move || {
             let mut cached_monitor: Option<xcap::Monitor> = None;
+            let mut cached_idx: u32 = u32::MAX;
             let mut rgb_scratch: Vec<u8> = Vec::new();
             let mut last_hash: u64 = 0;
             let mut idle_ticks: u32 = 0;
@@ -63,18 +87,21 @@ impl ScreenStreamer {
                 // receiver_count == 1 means only our own Self::frame_rx exists (no viewers)
                 if !active.load(Ordering::Relaxed) || frame_tx.receiver_count() <= 1 {
                     cached_monitor = None;
+                    cached_idx = u32::MAX;
                     last_hash = 0;
                     std::thread::sleep(Duration::from_millis(60));
                     continue;
                 }
 
-                if cached_monitor.is_none() {
-                    if let Ok(monitors) = xcap::Monitor::all() {
-                        cached_monitor = monitors
-                            .into_iter()
-                            .find(|m| m.is_primary())
-                            .or_else(|| xcap::Monitor::all().ok()?.into_iter().next());
-                    }
+                let wanted_idx = monitor_index.load(Ordering::Relaxed);
+                if cached_monitor.is_none() || cached_idx != wanted_idx {
+                    let monitors = Self::ordered_monitors();
+                    cached_monitor = monitors
+                        .into_iter()
+                        .nth(wanted_idx as usize)
+                        .or_else(|| Self::ordered_monitors().into_iter().next());
+                    cached_idx = wanted_idx;
+                    last_hash = 0;
                 }
 
                 let Some(monitor) = cached_monitor.as_ref() else {

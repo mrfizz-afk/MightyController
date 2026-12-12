@@ -249,6 +249,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
             allow_keyboard: cfg.permissions.allow_keyboard,
             allow_clipboard: cfg.permissions.allow_clipboard,
             screen_share_active: state.screen.active.load(Ordering::Relaxed),
+            monitor_count: ScreenStreamer::monitor_count(),
         }
     };
     if let Ok(json) = serde_json::to_string(&welcome) {
@@ -368,8 +369,9 @@ fn handle_client_message(
         }
         ClientMessage::MouseMoveAbs { x, y } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
                 if let Some(ctrl) = input_ctrl.as_mut() {
-                    let _ = ctrl.move_mouse_abs(x, y);
+                    let _ = ctrl.move_mouse_abs(x, y, mon);
                 }
             }
             None
@@ -389,8 +391,9 @@ fn handle_client_message(
             double,
         } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
                 if let Some(ctrl) = input_ctrl.as_mut() {
-                    let _ = ctrl.move_mouse_abs(x, y);
+                    let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_click(&button, double);
                 }
             }
@@ -414,8 +417,9 @@ fn handle_client_message(
         }
         ClientMessage::MouseDownAbs { x, y, button } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
                 if let Some(ctrl) = input_ctrl.as_mut() {
-                    let _ = ctrl.move_mouse_abs(x, y);
+                    let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_down(&button);
                 }
             }
@@ -423,8 +427,9 @@ fn handle_client_message(
         }
         ClientMessage::MouseUpAbs { x, y, button } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
                 if let Some(ctrl) = input_ctrl.as_mut() {
-                    let _ = ctrl.move_mouse_abs(x, y);
+                    let _ = ctrl.move_mouse_abs(x, y, mon);
                     let _ = ctrl.mouse_up(&button);
                 }
             }
@@ -530,6 +535,7 @@ fn handle_client_message(
             fps,
             quality,
             max_width,
+            monitor_index,
         } => {
             if let Some(f) = fps {
                 state.screen.fps.store(f.clamp(5, 60), Ordering::Relaxed);
@@ -546,13 +552,21 @@ fn handle_client_message(
                     .max_width
                     .store(mw.clamp(640, 1920), Ordering::Relaxed);
             }
+            if let Some(mi) = monitor_index {
+                state.screen.monitor_index.store(mi, Ordering::Relaxed);
+            }
             state.screen.active.store(enabled, Ordering::Relaxed);
+            let mon_label = if state.screen.monitor_index.load(Ordering::Relaxed) == 0 {
+                "Primary Display"
+            } else {
+                "2nd Display"
+            };
             state.log_activity(
                 "Screen",
                 if enabled {
-                    "Phone started screen share"
+                    format!("Phone started {} stream", mon_label)
                 } else {
-                    "Phone stopped screen share"
+                    "Phone stopped screen share".into()
                 },
             );
             None

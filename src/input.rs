@@ -1,7 +1,9 @@
+use crate::screen::ScreenStreamer;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 pub struct InputController {
     enigo: Enigo,
+    cached_monitor_idx: u32,
     screen_origin_x: i32,
     screen_origin_y: i32,
     screen_w: i32,
@@ -11,9 +13,10 @@ pub struct InputController {
 impl InputController {
     pub fn new() -> Result<Self, String> {
         let enigo = Enigo::new(&Settings::default()).map_err(|e| e.to_string())?;
-        let (ox, oy, w, h) = detect_primary_bounds();
+        let (ox, oy, w, h) = ScreenStreamer::monitor_bounds(0);
         Ok(Self {
             enigo,
+            cached_monitor_idx: 0,
             screen_origin_x: ox,
             screen_origin_y: oy,
             screen_w: w.max(1),
@@ -27,7 +30,15 @@ impl InputController {
             .map_err(|e| e.to_string())
     }
 
-    pub fn move_mouse_abs(&mut self, x_norm: f32, y_norm: f32) -> Result<(), String> {
+    pub fn move_mouse_abs(&mut self, x_norm: f32, y_norm: f32, monitor_idx: u32) -> Result<(), String> {
+        if self.cached_monitor_idx != monitor_idx {
+            let (ox, oy, w, h) = ScreenStreamer::monitor_bounds(monitor_idx);
+            self.cached_monitor_idx = monitor_idx;
+            self.screen_origin_x = ox;
+            self.screen_origin_y = oy;
+            self.screen_w = w.max(1);
+            self.screen_h = h.max(1);
+        }
         let cx = self.screen_origin_x
             + (x_norm.clamp(0.0, 1.0) * (self.screen_w - 1) as f32).round() as i32;
         let cy = self.screen_origin_y
@@ -82,21 +93,29 @@ impl InputController {
 
     pub fn press_key(&mut self, key_name: &str) -> Result<(), String> {
         let lower = key_name.to_lowercase();
-        // Support multi-key shortcuts like "ctrl+c", "alt+tab", "win+d"
+        // Support 2-key and 3-key shortcuts like "ctrl+c", "alt+tab", "ctrl+shift+esc", "win+d"
         if lower.contains('+') {
             let parts: Vec<&str> = lower.split('+').collect();
-            if parts.len() == 2 {
-                let modifier = match parts[0] {
-                    "ctrl" | "control" => Key::Control,
-                    "alt" => Key::Alt,
-                    "shift" => Key::Shift,
-                    "win" | "meta" => Key::Meta,
-                    _ => return Err(format!("Unsupported modifier: {}", parts[0])),
-                };
-                let target = parse_single_key(parts[1])?;
-                let _ = self.enigo.key(modifier, Direction::Press);
+            if parts.len() >= 2 {
+                let mut modifiers = Vec::new();
+                for &m in &parts[..parts.len() - 1] {
+                    let mod_key = match m {
+                        "ctrl" | "control" => Key::Control,
+                        "alt" => Key::Alt,
+                        "shift" => Key::Shift,
+                        "win" | "meta" => Key::Meta,
+                        _ => return Err(format!("Unsupported modifier: {}", m)),
+                    };
+                    modifiers.push(mod_key);
+                }
+                let target = parse_single_key(parts[parts.len() - 1])?;
+                for &mk in &modifiers {
+                    let _ = self.enigo.key(mk, Direction::Press);
+                }
                 let res = self.enigo.key(target, Direction::Click);
-                let _ = self.enigo.key(modifier, Direction::Release);
+                for &mk in modifiers.iter().rev() {
+                    let _ = self.enigo.key(mk, Direction::Release);
+                }
                 return res.map_err(|e| e.to_string());
             }
         }
@@ -124,9 +143,18 @@ fn parse_single_key(name: &str) -> Result<Key, String> {
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
         "delete" => Key::Delete,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
         "f4" => Key::F4,
         "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
         "f11" => Key::F11,
+        "f12" => Key::F12,
         "volume_up" => Key::VolumeUp,
         "volume_down" => Key::VolumeDown,
         "volume_mute" => Key::VolumeMute,
@@ -140,19 +168,6 @@ fn parse_single_key(name: &str) -> Result<Key, String> {
         other => return Err(format!("Unsupported key: {}", other)),
     };
     Ok(key)
-}
-
-fn detect_primary_bounds() -> (i32, i32, i32, i32) {
-    if let Ok(monitors) = xcap::Monitor::all() {
-        if let Some(m) = monitors
-            .iter()
-            .find(|m| m.is_primary())
-            .or_else(|| monitors.first())
-        {
-            return (m.x(), m.y(), m.width() as i32, m.height() as i32);
-        }
-    }
-    (0, 0, 1920, 1080)
 }
 
 fn parse_button(button: &str) -> Button {
