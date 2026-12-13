@@ -1,10 +1,17 @@
 package dev.onecontroll.phone.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.util.Size
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -31,12 +38,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -57,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.onecontroll.phone.media.CameraFrameEncoder
 import dev.onecontroll.phone.media.PhoneMicStreamer
 import dev.onecontroll.phone.net.OneControllClient
 import dev.onecontroll.phone.service.OneControllSession
@@ -67,38 +78,114 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ScreenScreen(client: OneControllClient) {
+fun ScreenScreen(
+    client: OneControllClient,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: (Boolean) -> Unit = {},
+    monitorIndex: Int = 0,
+    onMonitorIndexChange: (Int) -> Unit = {},
+) {
+    val context = LocalContext.current
     val connected by client.connected.collectAsState()
     val streaming by client.streaming.collectAsState()
+    val streamFps by client.streamFps.collectAsState()
     val frame by client.screenFrame.collectAsState()
     val monitorCount by client.monitorCount.collectAsState()
     val desktop2 by client.desktop2State.collectAsState()
     val remoteWindows by client.remoteWindows.collectAsState()
 
-    var targetFps by remember { mutableIntStateOf(30) }
-    var maxWidth by remember { mutableIntStateOf(960) }
-    // 0 = Mirror Primary Display, 1 = 2nd Monitor (Virtual Extended Display)
-    var monitorIndex by remember { mutableIntStateOf(0) }
-    // Trackpad mode = precision relative cursor anywhere on stream; Touch mode = direct tap-to-pixel
+    // Default to 60 FPS + 854px Ultra-Low-Latency preset for crisp, lag-free response
+    var targetFps by remember { mutableIntStateOf(60) }
+    var maxWidth by remember { mutableIntStateOf(854) }
+    // Trackpad mode = precision relative cursor on Desktop 1; Desktop 2 is always isolated direct touch
     var trackpadMode by remember { mutableStateOf(true) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var showWindowsSheet by remember { mutableStateOf(false) }
+    var showFullscreenHud by remember { mutableStateOf(false) }
     var launchAppText by remember { mutableStateOf("") }
     var quickText by remember { mutableStateOf("") }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var enablingDesktop2 by remember { mutableStateOf(false) }
 
-    // On Desktop 2 in Isolated mode, always use direct pixel touch so Desktop 1's real cursor never moves
-    val effectiveTrackpad = if (monitorIndex == 1 && desktop2.isolatedInput) false else trackpadMode
+    fun qualityForWidth(w: Int): Int = when {
+        w <= 854 -> 44
+        w <= 960 -> 50
+        w <= 1280 -> 54
+        else -> 46 // 1080p: crisp text while keeping frame size compact for 60 FPS
+    }
+
+    fun presetLabel(w: Int): String = when {
+        w <= 854 -> "Ultra"
+        w <= 960 -> "Fast"
+        w <= 1280 -> "720p"
+        else -> "1080p"
+    }
+
+    fun nextPresetWidth(w: Int): Int = when {
+        w <= 854 -> 960
+        w <= 960 -> 1280
+        w <= 1280 -> 1920
+        else -> 854
+    }
+
+    // Handle Android Back button/gesture to cleanly exit landscape fullscreen
+    BackHandler(enabled = fullscreen) {
+        onToggleFullscreen(false)
+    }
+
+    // Landscape orientation, immersive sticky system bars, and Keep Screen Awake while streaming/fullscreen
+    DisposableEffect(fullscreen, streaming) {
+        val activity = context as? Activity
+        val window = activity?.window
+        if (window != null) {
+            if (fullscreen || streaming) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            if (fullscreen) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            val w = activity?.window
+            if (w != null) {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (fullscreen) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    WindowCompat.getInsetsController(w, w.decorView)
+                        .show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+    }
+
+    // Desktop 2 always uses direct isolated pixel touch so phone input NEVER lands on Desktop 1
+    val effectiveTrackpad = if (monitorIndex == 1) false else trackpadMode
 
     // Auto-start Desktop 2 stream once virtual display comes online after tapping Enable
     LaunchedEffect(desktop2.monitorCount, desktop2.virtualActive) {
         if (enablingDesktop2 && desktop2.monitorCount >= 2) {
             enablingDesktop2 = false
-            monitorIndex = 1
-            client.setScreenShare(true, targetFps, 52, maxWidth, 1)
+            onMonitorIndexChange(1)
+            client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, 1)
+        }
+    }
+
+    // Reset enabling spinner if the PC reports an error
+    LaunchedEffect(Unit) {
+        client.toasts.collect {
+            if (enablingDesktop2 && desktop2.monitorCount < 2) {
+                enablingDesktop2 = false
+            }
         }
     }
 
@@ -137,17 +224,151 @@ fun ScreenScreen(client: OneControllClient) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .background(if (fullscreen) androidx.compose.ui.graphics.Color(0xFF06080B) else OneColors.Canvas)
+            .padding(
+                horizontal = if (fullscreen) 0.dp else 12.dp,
+                vertical = if (fullscreen) 0.dp else 10.dp
+            ),
+        verticalArrangement = Arrangement.spacedBy(if (fullscreen) 0.dp else 10.dp)
     ) {
-        // Live PC Screen with Pinch-to-Zoom (1x-4x), Pan, 2nd Monitor Support & Dual Cursor/Touch Mode
+        // Top Material 3 Segmented Display Switcher (hidden in Landscape Fullscreen)
+        if (!fullscreen) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f).height(48.dp)) {
+                    SegmentedButton(
+                        selected = monitorIndex == 0,
+                        onClick = {
+                            enablingDesktop2 = false
+                            onMonitorIndexChange(0)
+                            resetZoom()
+                            if (streaming) client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, 0)
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = OneColors.AccentContainer,
+                            activeContentColor = OneColors.Accent,
+                            activeBorderColor = OneColors.AccentBorder,
+                            inactiveContainerColor = OneColors.Surface,
+                            inactiveContentColor = OneColors.TextMuted,
+                            inactiveBorderColor = OneColors.BorderSubtle,
+                        ),
+                        label = { Text("Desktop 1", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+                    )
+                    SegmentedButton(
+                        selected = monitorIndex == 1,
+                        onClick = {
+                            onMonitorIndexChange(1)
+                            resetZoom()
+                            client.requestDesktop2Status()
+                            if (monitorCount >= 2) {
+                                if (streaming) {
+                                    client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, 1)
+                                }
+                            } else {
+                                if (streaming) {
+                                    client.setScreenShare(false, targetFps, qualityForWidth(maxWidth), maxWidth, 0)
+                                }
+                                if (connected && desktop2.driverInstalled && !enablingDesktop2) {
+                                    enablingDesktop2 = true
+                                    client.setDesktop2(true)
+                                }
+                            }
+                        },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        colors = SegmentedButtonDefaults.colors(
+                            activeContainerColor = OneColors.AccentContainer,
+                            activeContentColor = OneColors.Accent,
+                            activeBorderColor = OneColors.AccentBorder,
+                            inactiveContainerColor = OneColors.Surface,
+                            inactiveContentColor = OneColors.TextMuted,
+                            inactiveBorderColor = OneColors.BorderSubtle,
+                        ),
+                        label = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (desktop2.virtualActive) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(OneColors.Accent)
+                                    )
+                                }
+                                Text("Desktop 2", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    )
+                }
+                FilledTonalIconButton(
+                    onClick = {
+                        if (connected && !streaming) {
+                            if (monitorIndex == 1 && monitorCount < 2 && desktop2.driverInstalled) {
+                                enablingDesktop2 = true
+                                client.setDesktop2(true)
+                            } else {
+                                client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
+                            }
+                        }
+                        onToggleFullscreen(true)
+                    },
+                    enabled = connected,
+                    modifier = Modifier.size(48.dp),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = OneColors.SurfaceHigh,
+                        contentColor = OneColors.Accent
+                    )
+                ) {
+                    Icon(
+                        Icons.Outlined.Fullscreen,
+                        contentDescription = "Landscape Fullscreen",
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                if (desktop2.virtualActive) {
+                    FilledTonalIconButton(
+                        onClick = {
+                            enablingDesktop2 = false
+                            onMonitorIndexChange(0)
+                            resetZoom()
+                            client.setDesktop2(false)
+                        },
+                        modifier = Modifier.size(48.dp),
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = OneColors.DangerBg,
+                            contentColor = OneColors.Danger
+                        )
+                    ) {
+                        Icon(
+                            Icons.Outlined.PowerSettingsNew,
+                            contentDescription = "Disable Desktop 2",
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Live PC Screen with Pinch-to-Zoom (1x-4x), Pan, 2nd Extended Monitor Support & Isolated Desktop 2 Touch
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .clip(RoundedCornerShape(14.dp))
-                .background(androidx.compose.ui.graphics.Color(0xFF080A0D))
-                .border(1.dp, if (streaming) OneColors.AccentBorder else OneColors.BorderSubtle, RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(if (fullscreen) 0.dp else 14.dp))
+                .background(androidx.compose.ui.graphics.Color(0xFF06080B))
+                .then(
+                    if (fullscreen) Modifier
+                    else Modifier.border(
+                        1.dp,
+                        if (streaming) OneColors.AccentBorder else OneColors.BorderSubtle,
+                        RoundedCornerShape(14.dp)
+                    )
+                )
                 .onSizeChanged { boxSize = it }
                 .pointerInput(connected, streaming, effectiveTrackpad, boxSize) {
                     if (!connected || !streaming) return@pointerInput
@@ -214,9 +435,13 @@ fun ScreenScreen(client: OneControllClient) {
                                             (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
                                         )
                                     }
-                                } else if (abs(panChange.y) >= 8f) {
-                                    // At 1x zoom, 2-finger vertical drag scrolls the PC window!
-                                    client.mouseScroll(0, (panChange.y / 14f).roundToInt())
+                                } else if (abs(panChange.y) >= 8f || abs(panChange.x) >= 12f) {
+                                    // At 1x zoom, 2-finger drag scrolls the target display
+                                    val sx = if (abs(panChange.x) >= 12f) (panChange.x / 18f).roundToInt() else 0
+                                    val sy = if (abs(panChange.y) >= 8f) (panChange.y / 14f).roundToInt() else 0
+                                    if (sx != 0 || sy != 0) {
+                                        client.mouseScroll(sx, sy)
+                                    }
                                 }
                                 pressed.forEach { it.consume() }
                             } else if (!wasMultiTouch) {
@@ -264,42 +489,50 @@ fun ScreenScreen(client: OneControllClient) {
                             translationY = panOffset.y,
                         )
                 )
-                // Floating Desktop 2 mode badge in top-left when streaming Desktop 2
-                if (monitorIndex == 1 && monitorCount >= 2) {
+                // Floating live status + FPS badge in top-left (Portrait mode)
+                if (!fullscreen) {
                     Surface(
                         shape = CircleShape,
                         color = OneColors.Bar.copy(alpha = 0.86f),
-                        border = BorderStroke(1.dp, if (desktop2.isolatedInput) OneColors.AccentBorder else OneColors.BorderSubtle),
+                        border = BorderStroke(
+                            1.dp,
+                            if (monitorIndex == 1 && monitorCount >= 2) OneColors.AccentBorder else OneColors.BorderSubtle
+                        ),
                         modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (desktop2.isolatedInput) OneColors.Accent else OneColors.TextMuted)
+                                    .background(OneColors.Accent)
                             )
                             Text(
-                                text = if (desktop2.isolatedInput) "Desktop 2 · Isolated" else "Desktop 2 · Shared Cursor",
-                                fontSize = 11.sp,
+                                text = buildString {
+                                    append(if (monitorIndex == 1 && monitorCount >= 2) "Desktop 2" else "Desktop 1")
+                                    if (streamFps > 0) append(" · $streamFps fps")
+                                },
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = OneColors.TextPrimary
                             )
                         }
                     }
                 }
-                // Floating Zoom Reset badge in top-right when zoomed in
+                // Floating Zoom Reset badge when zoomed in
                 if (zoomScale > 1.05f) {
                     Surface(
                         onClick = { resetZoom() },
                         shape = CircleShape,
                         color = OneColors.Bar.copy(alpha = 0.88f),
                         border = BorderStroke(1.dp, OneColors.AccentBorder),
-                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                        modifier = Modifier
+                            .align(if (fullscreen) Alignment.BottomStart else Alignment.TopEnd)
+                            .padding(10.dp)
                     ) {
                         Text(
                             text = "${String.format("%.1f", zoomScale)}×  Reset",
@@ -308,6 +541,127 @@ fun ScreenScreen(client: OneControllClient) {
                             color = OneColors.Accent,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
+                    }
+                }
+                // Landscape Fullscreen collapsible floating Quick-HUD
+                if (fullscreen) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (showFullscreenHud) {
+                            Surface(
+                                shape = CircleShape,
+                                color = OneColors.Bar.copy(alpha = 0.90f),
+                                border = BorderStroke(1.dp, OneColors.BorderStrong)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            val next = if (monitorIndex == 0) 1 else 0
+                                            onMonitorIndexChange(next)
+                                            resetZoom()
+                                            if (next == 1 && monitorCount < 2 && desktop2.driverInstalled) {
+                                                enablingDesktop2 = true
+                                                client.setDesktop2(true)
+                                            } else {
+                                                client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, next)
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            if (monitorIndex == 1) "D2" else "D1",
+                                            color = OneColors.Accent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    if (monitorIndex == 1 && monitorCount >= 2) {
+                                        IconButton(
+                                            onClick = {
+                                                client.requestWindows()
+                                                showWindowsSheet = true
+                                            },
+                                            modifier = Modifier.size(40.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.Layers, contentDescription = "Windows", tint = OneColors.TextPrimary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { showKeyboardBar = !showKeyboardBar },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Keyboard,
+                                            contentDescription = "Keyboard",
+                                            tint = if (showKeyboardBar) OneColors.Accent else OneColors.TextPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            maxWidth = nextPresetWidth(maxWidth)
+                                            if (streaming) client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(presetLabel(maxWidth), color = OneColors.TextSecondary, fontSize = 12.sp)
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            targetFps = if (targetFps == 60) 30 else 60
+                                            if (streaming) client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("${targetFps}fps", color = OneColors.TextSecondary, fontSize = 12.sp)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showFullscreenHud = false
+                                            showKeyboardBar = false
+                                            onToggleFullscreen(false)
+                                        },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.FullscreenExit, contentDescription = "Exit Fullscreen", tint = OneColors.Danger, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                        Surface(
+                            onClick = { showFullscreenHud = !showFullscreenHud },
+                            shape = CircleShape,
+                            color = OneColors.Bar.copy(alpha = 0.78f),
+                            border = BorderStroke(1.dp, if (showFullscreenHud) OneColors.AccentBorder else OneColors.BorderSubtle)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Tune,
+                                    contentDescription = "Toggle Controls",
+                                    tint = OneColors.Accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (streamFps > 0) "${streamFps}fps" else "HUD",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = OneColors.TextPrimary
+                                )
+                            }
+                        }
                     }
                 }
             } else {
@@ -324,22 +678,22 @@ fun ScreenScreen(client: OneControllClient) {
                     )
                     Text(
                         if (!connected) "Connect to a PC first"
-                        else if (enablingDesktop2) "Creating Virtual Desktop 2..."
+                        else if (enablingDesktop2) "Connecting Extended Desktop 2..."
                         else if (streaming) "Waiting for frame..."
-                        else if (monitorIndex == 1) "Virtual Desktop 2"
-                        else "Desktop 1 (Primary)",
+                        else if (monitorIndex == 1) "Desktop 2 — Extended Display"
+                        else "Desktop 1 — Primary Display",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = OneColors.TextPrimary
                     )
                     Text(
                         if (monitorIndex == 1 && monitorCount < 2)
-                            "Create a real extended Windows display. Apps run independently on Desktop 2, your real mouse moves across the screen edge, and Isolated Touch never interferes with Desktop 1."
+                            "Adds an independent Windows extended monitor. Your PC mouse crosses over from Desktop 1, while phone touch and keyboard stay isolated to Desktop 2."
                         else if (monitorIndex == 1)
-                            "Desktop 2 is active ($monitorCount displays). Tap Start to stream it, or open Windows to send apps straight to Desktop 2."
+                            "Extended display active ($monitorCount monitors). Tap Start to stream Desktop 2, or open Windows to launch and move apps onto it."
                         else
                             "Pinch to zoom up to 4×. Cursor Mode glides the Windows mouse accurately; Touch Mode taps exact pixels.",
-                        fontSize = 12.5.sp,
+                        fontSize = 13.sp,
                         color = OneColors.TextMuted
                     )
                     if (connected && monitorIndex == 1 && monitorCount < 2) {
@@ -378,60 +732,62 @@ fun ScreenScreen(client: OneControllClient) {
             }
         }
 
-        // Quick Action strip right under the stream
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            if (monitorIndex == 1 && monitorCount >= 2) {
-                FilledTonalButton(
+        // Thumb-reachable 48dp Action Bar directly under the stream (hidden in Landscape Fullscreen)
+        if (!fullscreen) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                if (monitorIndex == 1 && monitorCount >= 2) {
+                    FilledTonalButton(
+                        onClick = {
+                            client.requestWindows()
+                            showWindowsSheet = true
+                        },
+                        enabled = connected,
+                        modifier = Modifier.weight(1.3f).height(48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp)
+                    ) {
+                        Icon(Icons.Outlined.Layers, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Windows", fontSize = 13.sp)
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = { client.mouseClick("left", false) },
+                        enabled = connected,
+                        modifier = Modifier.weight(1.2f).height(48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) { Text("Left Click", fontSize = 13.sp) }
+                    FilledTonalButton(
+                        onClick = { client.mouseClick("right", false) },
+                        enabled = connected,
+                        modifier = Modifier.weight(0.95f).height(48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) { Text("Right", fontSize = 13.sp) }
+                }
+                OutlinedButton(
+                    onClick = { showKeyboardBar = !showKeyboardBar },
+                    enabled = connected,
+                    modifier = Modifier.weight(1.1f).height(48.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) { Text(if (showKeyboardBar) "Hide KB" else "Keyboard", fontSize = 13.sp) }
+                Button(
                     onClick = {
-                        client.requestWindows()
-                        showWindowsSheet = true
+                        if (monitorIndex == 1 && monitorCount < 2 && desktop2.driverInstalled) {
+                            enablingDesktop2 = true
+                            client.setDesktop2(true)
+                        } else {
+                            client.setScreenShare(!streaming, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
+                        }
                     },
                     enabled = connected,
-                    modifier = Modifier.weight(1.4f).height(46.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp)
+                    modifier = Modifier.weight(1.1f).height(48.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (streaming) OneColors.DangerBg else OneColors.Accent,
+                        contentColor = if (streaming) OneColors.Danger else OneColors.TextOnAccent
+                    )
                 ) {
-                    Icon(Icons.Outlined.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Windows", fontSize = 12.5.sp)
+                    Text(if (streaming) "Stop" else "Start", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                 }
-            } else {
-                FilledTonalButton(
-                    onClick = { client.mouseClick("left", false) },
-                    enabled = connected,
-                    modifier = Modifier.weight(1.2f).height(46.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
-                ) { Text("Left Click", fontSize = 12.5.sp) }
-                FilledTonalButton(
-                    onClick = { client.mouseClick("right", false) },
-                    enabled = connected,
-                    modifier = Modifier.weight(1.0f).height(46.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp)
-                ) { Text("Right", fontSize = 12.5.sp) }
-            }
-            OutlinedButton(
-                onClick = { showKeyboardBar = !showKeyboardBar },
-                enabled = connected,
-                modifier = Modifier.weight(1.1f).height(46.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp)
-            ) { Text(if (showKeyboardBar) "Hide KB" else "Keyboard", fontSize = 12.5.sp) }
-            Button(
-                onClick = {
-                    if (monitorIndex == 1 && monitorCount < 2 && desktop2.driverInstalled) {
-                        enablingDesktop2 = true
-                        client.setDesktop2(true)
-                    } else {
-                        client.setScreenShare(!streaming, targetFps, 52, maxWidth, monitorIndex)
-                    }
-                },
-                enabled = connected,
-                modifier = Modifier.weight(1.15f).height(46.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (streaming) OneColors.DangerBg else OneColors.Accent,
-                    contentColor = if (streaming) OneColors.Danger else OneColors.TextOnAccent
-                )
-            ) {
-                Text(if (streaming) "Stop" else "Start", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -473,81 +829,42 @@ fun ScreenScreen(client: OneControllClient) {
             }
         }
 
-        // Clean /impeccable scrollable Display & Mode chip bar
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-        ) {
-            FilterChip(
-                selected = monitorIndex == 0,
-                onClick = {
-                    monitorIndex = 0
-                    if (streaming) client.setScreenShare(true, targetFps, 52, maxWidth, 0)
-                },
-                label = { Text("Desktop 1", fontSize = 11.5.sp) },
-            )
-            FilterChip(
-                selected = monitorIndex == 1,
-                onClick = {
-                    monitorIndex = 1
-                    client.requestDesktop2Status()
-                    if (streaming && monitorCount >= 2) {
-                        client.setScreenShare(true, targetFps, 52, maxWidth, 1)
-                    }
-                },
-                label = {
-                    Text(
-                        if (desktop2.virtualActive) "Desktop 2 •" else "Desktop 2",
-                        fontSize = 11.5.sp
+        // Focused secondary options strip (hidden in Landscape Fullscreen)
+        if (!fullscreen) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (monitorIndex == 0) {
+                    FilterChip(
+                        selected = trackpadMode,
+                        onClick = { trackpadMode = !trackpadMode },
+                        label = { Text(if (trackpadMode) "Cursor" else "Touch", fontSize = 12.sp) },
                     )
-                },
-            )
-            if (monitorIndex == 1 && monitorCount >= 2) {
+                } else {
+                    Text(
+                        text = "Isolated to Desktop 2",
+                        fontSize = 12.sp,
+                        color = OneColors.TextMuted,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 FilterChip(
-                    selected = desktop2.isolatedInput,
-                    onClick = { client.setDesktop2InputMode(!desktop2.isolatedInput) },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Outlined.Shield,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    },
-                    label = { Text(if (desktop2.isolatedInput) "Isolated" else "Shared Cursor", fontSize = 11.5.sp) },
-                )
-            } else {
-                FilterChip(
-                    selected = trackpadMode,
-                    onClick = { trackpadMode = !trackpadMode },
-                    label = { Text(if (trackpadMode) "Cursor" else "Touch", fontSize = 11.5.sp) },
-                )
-            }
-            FilterChip(
-                selected = maxWidth == 1280,
-                onClick = {
-                    maxWidth = if (maxWidth == 960) 1280 else 960
-                    if (streaming) client.setScreenShare(true, targetFps, if (maxWidth == 960) 48 else 58, maxWidth, monitorIndex)
-                },
-                label = { Text(if (maxWidth == 960) "Fast" else "720p", fontSize = 11.5.sp) },
-            )
-            if (desktop2.virtualActive) {
-                FilterChip(
-                    selected = false,
+                    selected = targetFps == 60,
                     onClick = {
-                        monitorIndex = 0
-                        client.setDesktop2(false)
+                        targetFps = if (targetFps == 60) 30 else 60
+                        if (streaming) client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
                     },
-                    leadingIcon = {
-                        Icon(
-                            Icons.Outlined.PowerSettingsNew,
-                            contentDescription = null,
-                            tint = OneColors.Danger,
-                            modifier = Modifier.size(15.dp)
-                        )
+                    label = { Text("${targetFps} FPS", fontSize = 12.sp) },
+                )
+                FilterChip(
+                    selected = maxWidth > 854,
+                    onClick = {
+                        maxWidth = nextPresetWidth(maxWidth)
+                        if (streaming) client.setScreenShare(true, targetFps, qualityForWidth(maxWidth), maxWidth, monitorIndex)
                     },
-                    label = { Text("Disable D2", fontSize = 11.5.sp, color = OneColors.Danger) },
+                    label = { Text(presetLabel(maxWidth), fontSize = 12.sp) },
                 )
             }
         }
@@ -600,7 +917,7 @@ fun ScreenScreen(client: OneControllClient) {
                         AssistChip(
                             onClick = { client.launchOnDesktop2(cmd) },
                             leadingIcon = {
-                                Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
                             },
                             label = { Text(label, fontSize = 12.sp) }
                         )
@@ -691,9 +1008,11 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
     val micActive by micStreamer.active.collectAsState()
     val micMuted by micStreamer.muted.collectAsState()
     val micLevel by micStreamer.level.collectAsState()
+    val micDb by micStreamer.db.collectAsState()
 
     // Backed by OneControllSession + OneControllService so camera & mic NEVER stop on tab switch or background!
     val cameraActive by OneControllSession.cameraActive.collectAsState()
+    val camActualFps by CameraFrameEncoder.actualFps.collectAsState()
     val useFrontCamera by OneControllSession.useFrontCamera.collectAsState()
     val torchEnabled by OneControllSession.torchEnabled.collectAsState()
     val linearZoom by OneControllSession.linearZoom.collectAsState()
@@ -766,12 +1085,42 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { if (micActive && !micMuted) micLevel else 0f },
-                modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                color = OneColors.Accent,
-                trackColor = OneColors.Canvas,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LinearProgressIndicator(
+                    progress = { if (micActive && !micMuted) micLevel else 0f },
+                    modifier = Modifier.weight(1f).height(8.dp).clip(CircleShape),
+                    color = when {
+                        !micActive || micMuted -> OneColors.TextMuted
+                        micDb >= -6f -> OneColors.Danger
+                        micDb >= -14f -> OneColors.Warning
+                        else -> OneColors.Accent
+                    },
+                    trackColor = OneColors.Canvas,
+                )
+                Text(
+                    text = when {
+                        !micActive -> "Off"
+                        micMuted -> "Muted"
+                        micDb <= -59f -> "-∞ dB"
+                        else -> "${micDb.roundToInt()} dB"
+                    },
+                    fontSize = 12.sp,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = when {
+                        !micActive || micMuted -> OneColors.TextMuted
+                        micDb >= -6f -> OneColors.Danger
+                        micDb >= -14f -> OneColors.Warning
+                        else -> OneColors.Accent
+                    },
+                    modifier = Modifier.width(56.dp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End
+                )
+            }
 
             if (micActive) {
                 OutlinedButton(
@@ -792,9 +1141,30 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Phone Camera", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Phone Camera", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                        if (cameraActive) {
+                            Surface(
+                                shape = CircleShape,
+                                color = OneColors.AccentContainer,
+                                border = BorderStroke(1.dp, OneColors.AccentBorder)
+                            ) {
+                                Text(
+                                    text = "${camActualFps} fps",
+                                    fontSize = 11.sp,
+                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = OneColors.Accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        if (cameraActive) "Live in background until stopped" else "Discord / Messenger Native Webcam",
+                        if (cameraActive) "${camResHeight}p · target ${camFps} FPS" else "Discord / Messenger Native Webcam",
                         fontSize = 12.sp,
                         color = if (cameraActive) OneColors.Accent else OneColors.TextSecondary
                     )
@@ -827,8 +1197,15 @@ fun MediaScreen(client: OneControllClient, micStreamer: PhoneMicStreamer) {
                 FilterChip(selected = camResHeight == 1080, onClick = { OneControllSession.setCamResolution(1080) }, label = { Text("1080p") })
                 Spacer(Modifier.weight(1f))
                 FilterChip(
-                    selected = camFps == 30,
-                    onClick = { OneControllSession.setCamFps(if (camFps == 30) 15 else 30) },
+                    selected = camFps >= 60,
+                    onClick = {
+                        val nextFps = when {
+                            camFps < 30 -> 30
+                            camFps == 30 -> 60
+                            else -> 30
+                        }
+                        OneControllSession.setCamFps(nextFps)
+                    },
                     label = { Text("${camFps} FPS") }
                 )
             }

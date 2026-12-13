@@ -1,0 +1,1341 @@
+package dev.onecontroll.phone.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.theme.OneColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+@Composable
+fun AiCodingScreen(client: OneControllClient) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("onecontroll_ai_prefs", Context.MODE_PRIVATE) }
+    val connected by client.connected.collectAsState()
+    val sessions by client.aiCodingSessions.collectAsState()
+    val approvals by client.aiApprovals.collectAsState()
+    val prompts by client.aiPromptResults.collectAsState()
+    val hooksStatus by client.aiHooksStatus.collectAsState()
+    val availableModels by client.aiAvailableModels.collectAsState()
+
+    var replyMap by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var promptInput by remember { mutableStateOf("") }
+    var selectedTool by remember { mutableStateOf("auto") }
+    var selectedModel by remember { mutableStateOf(prefs.getString("ai_model", "default") ?: "default") }
+    var selectedEffort by remember { mutableStateOf(prefs.getString("ai_effort", "medium") ?: "medium") }
+    var expandedResultIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var copiedResultId by remember { mutableStateOf<String?>(null) }
+    var historyMenuExpanded by remember { mutableStateOf(false) }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
+    var showToolsAndHooks by remember { mutableStateOf(false) }
+    var pendingAttachments by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
+    var uploadingAttachments by remember { mutableStateOf(false) }
+
+    val pickAiFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val added = uris.map { u ->
+                val name = context.contentResolver.query(u, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (c.moveToFirst() && idx >= 0) c.getString(idx) else null
+                } ?: u.lastPathSegment?.substringAfterLast('/') ?: "file"
+                u to name
+            }
+            pendingAttachments = (pendingAttachments + added).distinctBy { it.first }.take(5)
+        }
+    }
+
+    var savedHistory by remember {
+        val raw = prefs.getString("ai_cmd_history", "") ?: ""
+        val parsed = raw.split("\u001E").map { it.trim() }.filter { it.isNotEmpty() }
+        mutableStateOf(parsed)
+    }
+
+    fun recordHistory(cmd: String) {
+        val clean = cmd.trim()
+        if (clean.isEmpty()) return
+        val updated = (listOf(clean) + savedHistory.filterNot { it == clean }).take(25)
+        savedHistory = updated
+        prefs.edit().putString("ai_cmd_history", updated.joinToString("\u001E")).apply()
+    }
+
+    fun clearHistory() {
+        savedHistory = emptyList()
+        prefs.edit().remove("ai_cmd_history").apply()
+    }
+
+    // Merge local saved history with live PC prompt history (deduplicated)
+    val combinedHistory = remember(savedHistory, prompts) {
+        val seen = LinkedHashSet<String>()
+        prompts.forEach { if (it.prompt.isNotBlank()) seen.add(it.prompt.trim()) }
+        savedHistory.forEach { if (it.isNotBlank()) seen.add(it.trim()) }
+        seen.toList().take(25)
+    }
+
+    LaunchedEffect(copiedResultId) {
+        if (copiedResultId != null) {
+            kotlinx.coroutines.delay(1800)
+            copiedResultId = null
+        }
+    }
+
+    val toolOptions = remember {
+        listOf(
+            "auto" to "Auto",
+            "antigravity" to "Antigravity",
+            "claude" to "Claude",
+            "codex" to "Codex",
+            "ollama" to "Ollama",
+        )
+    }
+
+    val effortOptions = remember {
+        listOf(
+            "low" to "Low",
+            "medium" to "Mid",
+            "high" to "High",
+        )
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) client.requestAiCoding()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "AI Coding",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OneColors.TextPrimary
+                )
+                Text(
+                    if (connected) "Remote commands, model effort & approval alerts" else "Connect to PC to control AI tools",
+                    fontSize = 12.sp,
+                    color = OneColors.TextSecondary
+                )
+            }
+            FilledTonalIconButton(
+                onClick = { if (connected) client.requestAiCoding() },
+                enabled = connected,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(Icons.Outlined.Refresh, contentDescription = "Refresh AI status", tint = OneColors.Accent)
+            }
+        }
+
+        // 1. Pending Remote Approvals (Accept / Reject / Custom)
+        if (approvals.isNotEmpty()) {
+            TonalCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Needs Your Input (${approvals.size})",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.Warning
+                    )
+                }
+                approvals.forEach { apr ->
+                    val replyText = replyMap[apr.id] ?: ""
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = OneColors.Canvas,
+                        border = BorderStroke(1.dp, OneColors.AccentBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(apr.tool, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = OneColors.Accent)
+                                Text(apr.createdAt, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                            }
+                            Text(apr.title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                            if (apr.detail.isNotEmpty()) {
+                                Text(apr.detail, fontSize = 12.5.sp, color = OneColors.TextSecondary)
+                            }
+                            OutlinedTextField(
+                                value = replyText,
+                                onValueChange = { v -> replyMap = replyMap + (apr.id to v) },
+                                placeholder = { Text("Custom instruction or answer...", fontSize = 12.5.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = { client.respondAiApproval(apr.id, "allow", replyText.ifBlank { null }) },
+                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                                ) { Text("Accept", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                                OutlinedButton(
+                                    onClick = { client.respondAiApproval(apr.id, "deny", replyText.ifBlank { null }) },
+                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                    border = BorderStroke(1.dp, OneColors.DangerBorder)
+                                ) { Text("Reject", fontSize = 12.sp, color = OneColors.Danger) }
+                                FilledTonalButton(
+                                    onClick = {
+                                        val msg = replyText.trim().ifBlank { "Continue with best judgment" }
+                                        client.respondAiApproval(apr.id, "custom", msg)
+                                    },
+                                    modifier = Modifier.weight(1.1f).height(44.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                ) { Text("Custom", fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Command AI on PC (Tool + Effort + History Dropdown + Prompt)
+        TonalCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Command AI",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OneColors.TextPrimary
+                )
+                Box {
+                    OutlinedButton(
+                        onClick = { historyMenuExpanded = true },
+                        enabled = combinedHistory.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp),
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                    ) {
+                        Icon(
+                            Icons.Outlined.History,
+                            contentDescription = "Command history",
+                            tint = if (combinedHistory.isNotEmpty()) OneColors.Accent else OneColors.TextMuted,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (combinedHistory.isEmpty()) "History" else "History (${combinedHistory.size})",
+                            fontSize = 12.sp,
+                            color = if (combinedHistory.isNotEmpty()) OneColors.TextPrimary else OneColors.TextMuted
+                        )
+                        Icon(
+                            Icons.Outlined.ArrowDropDown,
+                            contentDescription = null,
+                            tint = OneColors.TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = historyMenuExpanded,
+                        onDismissRequest = { historyMenuExpanded = false },
+                        modifier = Modifier.background(OneColors.Surface)
+                    ) {
+                        combinedHistory.forEach { cmd ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        cmd,
+                                        fontSize = 13.sp,
+                                        color = OneColors.TextPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                onClick = {
+                                    promptInput = cmd
+                                    historyMenuExpanded = false
+                                }
+                            )
+                        }
+                        if (savedHistory.isNotEmpty()) {
+                            HorizontalDivider(color = OneColors.BorderSubtle)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "Clear command history",
+                                        fontSize = 12.5.sp,
+                                        color = OneColors.Danger
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = null,
+                                        tint = OneColors.Danger,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                onClick = {
+                                    clearHistory()
+                                    historyMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Tool selector
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                toolOptions.forEach { (id, label) ->
+                    FilterChip(
+                        selected = selectedTool == id,
+                        onClick = {
+                            selectedTool = id
+                            selectedModel = "default"
+                            prefs.edit().putString("ai_model", "default").apply()
+                        },
+                        label = { Text(label, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            // Model dropdown (live from PC) + Effort selector
+            val filteredModels = remember(availableModels, selectedTool) {
+                when (selectedTool) {
+                    "antigravity" -> availableModels.filter { it.tool.equals("Antigravity", ignoreCase = true) }
+                    "ollama" -> availableModels.filter { it.tool.equals("Ollama", ignoreCase = true) }
+                    "auto" -> availableModels
+                    else -> emptyList()
+                }
+            }
+            val selectedModelLabel = remember(selectedModel, filteredModels) {
+                if (selectedModel == "default") "Default Model"
+                else filteredModels.firstOrNull { it.id == selectedModel }?.label ?: "Default Model"
+            }
+
+            if (filteredModels.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Model", fontSize = 12.sp, color = OneColors.TextSecondary)
+                    Box {
+                        OutlinedButton(
+                            onClick = { modelMenuExpanded = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp),
+                            border = BorderStroke(1.dp, OneColors.AccentBorder)
+                        ) {
+                            Text(
+                                selectedModelLabel,
+                                fontSize = 12.sp,
+                                color = OneColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.Outlined.ArrowDropDown,
+                                contentDescription = "Pick model",
+                                tint = OneColors.Accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = modelMenuExpanded,
+                            onDismissRequest = { modelMenuExpanded = false },
+                            modifier = Modifier.background(OneColors.Surface)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Default (PC Setting)", fontSize = 13.sp, color = OneColors.TextPrimary) },
+                                onClick = {
+                                    selectedModel = "default"
+                                    prefs.edit().putString("ai_model", "default").apply()
+                                    modelMenuExpanded = false
+                                }
+                            )
+                            HorizontalDivider(color = OneColors.BorderSubtle)
+                            filteredModels.forEach { m ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(m.label, fontSize = 13.sp, color = OneColors.TextPrimary)
+                                            if (selectedTool == "auto") {
+                                                Text(m.tool, fontSize = 11.sp, color = OneColors.TextMuted)
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        selectedModel = m.id
+                                        prefs.edit().putString("ai_model", m.id).apply()
+                                        modelMenuExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reasoning effort selector (Low / Mid / High)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Effort", fontSize = 12.sp, color = OneColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    effortOptions.forEach { (id, label) ->
+                        FilterChip(
+                            selected = selectedEffort == id,
+                            onClick = {
+                                selectedEffort = id
+                                prefs.edit().putString("ai_effort", id).apply()
+                            },
+                            label = { Text(label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = promptInput,
+                onValueChange = { promptInput = it },
+                placeholder = { Text("Ask AI to inspect, fix, run tests, or summarize...", fontSize = 13.sp) },
+                minLines = 2,
+                maxLines = 4,
+                enabled = connected,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Attach Pics / PDFs row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = { pickAiFilesLauncher.launch(arrayOf("image/*", "application/pdf")) },
+                    enabled = connected && !uploadingAttachments,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(36.dp),
+                    border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                ) {
+                    Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Attach Pic / PDF", fontSize = 12.sp, color = OneColors.TextPrimary)
+                }
+                if (pendingAttachments.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+                    ) {
+                        pendingAttachments.forEach { (uri, name) ->
+                            InputChip(
+                                selected = true,
+                                onClick = { pendingAttachments = pendingAttachments.filterNot { it.first == uri } },
+                                label = { Text(name, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                trailingIcon = {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp))
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                listOf(
+                    "Summarize git status & recent changes",
+                    "Check build errors and summarize fixes",
+                    "Run tests and summarize results"
+                ).forEach { preset ->
+                    AssistChip(
+                        onClick = { promptInput = preset },
+                        enabled = connected,
+                        label = { Text(preset, fontSize = 11.5.sp) }
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    val p = promptInput.trim()
+                    val filesToUpload = pendingAttachments
+                    if (p.isNotEmpty() || filesToUpload.isNotEmpty()) {
+                        if (p.isNotEmpty()) recordHistory(p)
+                        promptInput = ""
+                        pendingAttachments = emptyList()
+                        scope.launch {
+                            val uploadedPaths = mutableListOf<String>()
+                            if (filesToUpload.isNotEmpty()) {
+                                uploadingAttachments = true
+                                for ((uri, _) in filesToUpload) {
+                                    val res = client.uploadAiAttachment(uri)
+                                    if (res != null) uploadedPaths.add(res.first)
+                                }
+                                uploadingAttachments = false
+                            }
+                            client.runAiPrompt(
+                                tool = selectedTool,
+                                prompt = p,
+                                model = selectedModel.takeIf { it != "default" },
+                                effort = selectedEffort,
+                                attachments = uploadedPaths
+                            )
+                        }
+                    }
+                },
+                enabled = connected && !uploadingAttachments && (promptInput.isNotBlank() || pendingAttachments.isNotEmpty()),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+            ) {
+                if (uploadingAttachments) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = OneColors.TextOnAccent)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Uploading attachments...", fontWeight = FontWeight.SemiBold)
+                } else {
+                    Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Run Command & Summarize", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // 3. Summarized AI Command Results (with Model + Effort badge, Copy, Delete, Expand)
+        if (prompts.isNotEmpty()) {
+            TonalCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Results (${prompts.size})",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextPrimary
+                    )
+                    if (prompts.size > 1) {
+                        TextButton(
+                            onClick = { client.clearAiPrompts() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Clear all", fontSize = 12.sp, color = OneColors.TextSecondary)
+                        }
+                    }
+                }
+
+                prompts.forEachIndexed { idx, pr ->
+                    if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                    val expanded = pr.id in expandedResultIds
+                    val isCopied = copiedResultId == pr.id
+                    val copyPayload = if (pr.rawOutput.isNotBlank()) pr.rawOutput else pr.summary
+                    val modelMeta = buildString {
+                        append(pr.model.ifBlank { pr.tool })
+                        if (pr.effort.isNotBlank()) {
+                            append(" · ")
+                            append(pr.effort)
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // Top metadata row: Tool + Model/Effort pill + Status + Actions
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = OneColors.AccentContainer,
+                                    border = BorderStroke(1.dp, OneColors.AccentBorder)
+                                ) {
+                                    Text(
+                                        text = modelMeta,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = OneColors.Accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (pr.status == "running") {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp,
+                                        color = OneColors.Accent
+                                    )
+                                } else {
+                                    val secStr = if (pr.durationMs > 0) String.format("%.1fs", pr.durationMs / 1000f) else ""
+                                    Text(
+                                        if (pr.status == "error") "Error" else secStr.ifEmpty { "Done" },
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (pr.status == "error") OneColors.Danger else OneColors.Success
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("AI Result", copyPayload))
+                                        copiedResultId = pr.id
+                                    },
+                                    enabled = copyPayload.isNotBlank(),
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        if (isCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                                        contentDescription = "Copy result",
+                                        tint = if (isCopied) OneColors.Success else OneColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { client.deleteAiPrompt(pr.id) },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete result",
+                                        tint = OneColors.TextMuted,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            pr.prompt,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = OneColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        if (pr.attachments.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                            ) {
+                                pr.attachments.forEach { fname ->
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = OneColors.Canvas,
+                                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(12.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(fname, fontSize = 11.sp, color = OneColors.TextSecondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = OneColors.Canvas,
+                            border = BorderStroke(
+                                1.dp,
+                                if (pr.status == "error") OneColors.DangerBorder else OneColors.BorderSubtle
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (expanded && pr.rawOutput.isNotBlank()) pr.rawOutput else pr.summary,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = if (pr.status == "error") OneColors.Danger else OneColors.TextPrimary,
+                                modifier = Modifier.padding(11.dp)
+                            )
+                        }
+
+                        if (pr.storedAt.isNotBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Chat Path", pr.storedAt))
+                                        copiedResultId = pr.id
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = OneColors.TextMuted, modifier = Modifier.size(13.dp))
+                                Text(
+                                    "Saved: ${pr.storedAt}",
+                                    fontSize = 10.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = OneColors.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${pr.tool} · ${pr.createdAt}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = OneColors.TextMuted
+                            )
+                            if (pr.status == "done" && pr.rawOutput.length > pr.summary.length) {
+                                TextButton(
+                                    onClick = {
+                                        expandedResultIds = if (expanded) expandedResultIds - pr.id else expandedResultIds + pr.id
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        if (expanded) "Show summary" else "Full output",
+                                        fontSize = 12.sp,
+                                        color = OneColors.Accent
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Compact Collapsible Tools & Hooks Section (keeps focus on Commands & Results)
+        TonalCard {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showToolsAndHooks = !showToolsAndHooks },
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "PC Tools & Hooks (${sessions.size})",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextPrimary
+                    )
+                    Text(
+                        hooksStatus,
+                        fontSize = 11.5.sp,
+                        color = OneColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    if (showToolsAndHooks) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    contentDescription = "Toggle tools and hooks",
+                    tint = OneColors.TextSecondary
+                )
+            }
+
+            if (showToolsAndHooks) {
+                HorizontalDivider(color = OneColors.BorderSubtle)
+                if (sessions.isEmpty()) {
+                    Text(
+                        "No active local AI coding tools detected yet.",
+                        fontSize = 12.5.sp,
+                        color = OneColors.TextMuted
+                    )
+                } else {
+                    sessions.forEachIndexed { idx, s ->
+                        if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                        val isActive = s.status == "active"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isActive) OneColors.Success else OneColors.TextMuted)
+                                    )
+                                    Text(s.tool, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                                    Text(s.model, fontSize = 11.5.sp, color = OneColors.Accent)
+                                }
+                                Text(
+                                    "${s.title} · ${s.detail}",
+                                    fontSize = 12.sp,
+                                    color = OneColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(s.updatedAgo, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = OneColors.BorderSubtle)
+                Text(
+                    "Hooks forward Claude Code, Cursor, and CLI agent prompts to your phone for Accept / Reject / Custom input.",
+                    fontSize = 12.sp,
+                    color = OneColors.TextSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { client.installAiHooks() },
+                        enabled = connected,
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                    ) { Text("Install Hooks", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) }
+                    FilledTonalButton(
+                        onClick = { client.testAiApproval() },
+                        enabled = connected,
+                        modifier = Modifier.weight(1f).height(44.dp)
+                    ) { Text("Test Alert", fontSize = 12.5.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AudioMixerScreen(client: OneControllClient) {
+    val connected by client.connected.collectAsState()
+    val masterVol by client.volumeLevel.collectAsState()
+    val masterMuted by client.volumeMuted.collectAsState()
+    val sessions by client.audioSessions.collectAsState()
+
+    var masterSlider by remember { mutableFloatStateOf(masterVol.toFloat()) }
+    var masterDragging by remember { mutableStateOf(false) }
+    var masterTouchMs by remember { mutableLongStateOf(0L) }
+    var masterSentMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(masterVol) {
+        if (!masterDragging && System.currentTimeMillis() - masterTouchMs > 500L) {
+            masterSlider = masterVol.toFloat()
+        }
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) {
+            client.requestAudioSessions()
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Per-App Audio Mixer", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text("Windows Core Audio master & per-app sliders", fontSize = 12.sp, color = OneColors.TextSecondary)
+            }
+            FilledTonalIconButton(
+                onClick = { if (connected) client.requestAudioSessions() },
+                enabled = connected,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(Icons.Outlined.Refresh, contentDescription = "Refresh audio apps", tint = OneColors.Accent)
+            }
+        }
+
+        TonalCard {
+            Text("Master Output", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconButton(onClick = { client.pressKey("volume_mute") }, enabled = connected, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        if (masterMuted || masterSlider <= 0f) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                        contentDescription = "Mute Master",
+                        tint = if (masterMuted) OneColors.Danger else OneColors.Accent
+                    )
+                }
+                Slider(
+                    value = masterSlider,
+                    onValueChange = { v ->
+                        val now = System.currentTimeMillis()
+                        masterDragging = true
+                        masterTouchMs = now
+                        masterSlider = v
+                        if (now - masterSentMs >= 55L) {
+                            masterSentMs = now
+                            client.setVolume(v.roundToInt())
+                        }
+                    },
+                    onValueChangeFinished = {
+                        masterDragging = false
+                        masterTouchMs = System.currentTimeMillis()
+                        client.setVolume(masterSlider.roundToInt())
+                    },
+                    valueRange = 0f..100f,
+                    enabled = connected,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "${masterSlider.roundToInt()}%",
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = OneColors.TextSecondary,
+                    modifier = Modifier.width(40.dp)
+                )
+            }
+        }
+
+        TonalCard {
+            Text("Applications (${sessions.size})", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            if (sessions.isEmpty()) {
+                Text(
+                    if (connected) "No active app audio sessions found. Play audio on your PC and tap Refresh." else "Connect to PC to view audio apps.",
+                    fontSize = 12.5.sp,
+                    color = OneColors.TextMuted
+                )
+            } else {
+                sessions.forEachIndexed { idx, app ->
+                    key(app.pid, app.name) {
+                        if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                        var appSlider by remember { mutableFloatStateOf(app.volume.toFloat()) }
+                        var appDragging by remember { mutableStateOf(false) }
+                        var appTouchMs by remember { mutableLongStateOf(0L) }
+                        var appSentMs by remember { mutableLongStateOf(0L) }
+
+                        LaunchedEffect(app.volume) {
+                            if (!appDragging && System.currentTimeMillis() - appTouchMs > 500L) {
+                                appSlider = app.volume.toFloat()
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(app.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text(
+                                    if (app.muted) "Muted" else "${appSlider.roundToInt()}%",
+                                    fontSize = 12.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (app.muted) OneColors.Danger else OneColors.Accent
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                IconButton(
+                                    onClick = { client.setAppMute(app.pid, !app.muted) },
+                                    enabled = connected,
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Icon(
+                                        if (app.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                        contentDescription = "Mute ${app.name}",
+                                        tint = if (app.muted) OneColors.Danger else OneColors.TextSecondary,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                Slider(
+                                    value = appSlider,
+                                    onValueChange = { v ->
+                                        val now = System.currentTimeMillis()
+                                        appDragging = true
+                                        appTouchMs = now
+                                        appSlider = v
+                                        if (now - appSentMs >= 55L) {
+                                            appSentMs = now
+                                            client.setAppVolume(app.pid, v.roundToInt())
+                                        }
+                                    },
+                                    onValueChangeFinished = {
+                                        appDragging = false
+                                        appTouchMs = System.currentTimeMillis()
+                                        client.setAppVolume(app.pid, appSlider.roundToInt())
+                                    },
+                                    valueRange = 0f..100f,
+                                    enabled = connected,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ClipboardAndAlertsScreen(client: OneControllClient) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val connected by client.connected.collectAsState()
+    val history by client.clipboardHistory.collectAsState()
+    val notifications by client.notifications.collectAsState()
+
+    var imageCache by remember { mutableStateOf<Map<String, Pair<ByteArray, ImageBitmap>>>(emptyMap()) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    val pickClipImageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null && connected) {
+            scope.launch {
+                val ok = client.uploadClipboardImage(uri)
+                statusBanner = if (ok) "Sent image to PC clipboard" else "Image upload failed"
+            }
+        }
+    }
+
+    LaunchedEffect(statusBanner) {
+        if (statusBanner != null) {
+            kotlinx.coroutines.delay(2200)
+            statusBanner = null
+        }
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) {
+            client.requestClipboardHistory()
+            client.requestNotifications()
+        }
+    }
+
+    // Lazily fetch thumbnails for synced clipboard images
+    LaunchedEffect(history, connected) {
+        if (!connected) return@LaunchedEffect
+        val missing = history.mapNotNull { it.imageId }.filter { it !in imageCache }
+        for (imgId in missing.take(8)) {
+            val bytes = client.fetchClipboardImageBytes(imgId) ?: continue
+            val bmp = withContext(Dispatchers.Default) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } ?: continue
+            imageCache = imageCache + (imgId to (bytes to bmp))
+        }
+    }
+
+    fun copyEntryToPhone(entry: dev.onecontroll.phone.net.ClipboardEntry) {
+        if (entry.kind == "image" && entry.imageId != null) {
+            scope.launch {
+                val cached = imageCache[entry.imageId]?.first
+                val bytes = cached ?: client.fetchClipboardImageBytes(entry.imageId)
+                if (bytes != null) {
+                    val ok = client.copyImageBytesToPhoneClipboard(bytes, entry.imageId)
+                    statusBanner = if (ok) "Copied image to phone clipboard" else "Failed copying image"
+                }
+            }
+        } else if (entry.text.isNotBlank()) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("OneControll", entry.text))
+            statusBanner = "Copied text to phone clipboard"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Clipboard & Notifications", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+
+        if (statusBanner != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = OneColors.AccentContainer,
+                border = BorderStroke(1.dp, OneColors.AccentBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    statusBanner!!,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = OneColors.Accent,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        // Clipboard History Bridge (Text + Images, Bidirectional)
+        TonalCard {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Clipboard Bridge", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text("${history.size} clips", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+            }
+
+            // Row 1: Sync Actions (Pull PC / Push Phone Text or Pic / Send Pic from Gallery)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { client.requestClipboard() },
+                    enabled = connected,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) { Text("Pull PC", fontSize = 12.sp) }
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip
+                        val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                        val uri = item?.uri
+                        val mime = uri?.let { context.contentResolver.getType(it) } ?: ""
+                        if (uri != null && mime.startsWith("image/")) {
+                            scope.launch {
+                                val ok = client.uploadClipboardImage(uri)
+                                statusBanner = if (ok) "Pushed phone image to PC" else "Image push failed"
+                            }
+                        } else {
+                            val text = item?.coerceToText(context)?.toString().orEmpty()
+                            if (text.isNotEmpty()) {
+                                client.pushClipboard(text)
+                                statusBanner = "Pushed phone text to PC"
+                            } else {
+                                statusBanner = "Phone clipboard is empty"
+                            }
+                        }
+                    },
+                    enabled = connected,
+                    modifier = Modifier.weight(1.1f).height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                ) { Text("Push Phone", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                FilledTonalButton(
+                    onClick = { pickClipImageLauncher.launch("image/*") },
+                    enabled = connected,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Send Pic", fontSize = 12.sp)
+                }
+            }
+
+            // Row 2: Copy Recent vs Whole Clipboard (Phone & PC)
+            if (history.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    AssistChip(
+                        onClick = { copyEntryToPhone(history.first()) },
+                        label = { Text("Copy Recent → Phone", fontSize = 11.5.sp) }
+                    )
+                    AssistChip(
+                        onClick = {
+                            val allText = history
+                                .filter { it.kind == "text" && it.text.isNotBlank() }
+                                .joinToString("\n---\n") { it.text }
+                            if (allText.isNotBlank()) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("OneControll All", allText))
+                                statusBanner = "Copied all text clips to phone"
+                            }
+                        },
+                        label = { Text("Copy All → Phone", fontSize = 11.5.sp) }
+                    )
+                    AssistChip(
+                        onClick = {
+                            client.copyClipboardToPc("recent")
+                            statusBanner = "Copied recent clip to PC"
+                        },
+                        enabled = connected,
+                        label = { Text("Copy Recent → PC", fontSize = 11.5.sp) }
+                    )
+                    AssistChip(
+                        onClick = {
+                            client.copyClipboardToPc("all")
+                            statusBanner = "Copied all text clips to PC"
+                        },
+                        enabled = connected,
+                        label = { Text("Copy All → PC", fontSize = 11.5.sp) }
+                    )
+                }
+            }
+
+            if (history.isEmpty()) {
+                Text(
+                    "Synced text & screenshots between your PC and phone will appear here automatically.",
+                    fontSize = 12.5.sp,
+                    color = OneColors.TextMuted
+                )
+            } else {
+                history.forEachIndexed { idx, entry ->
+                    if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { copyEntryToPhone(entry) }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(entry.source, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = OneColors.Accent)
+                                Text(entry.timestamp, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = { copyEntryToPhone(entry) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("To Phone", fontSize = 11.sp, color = OneColors.Accent) }
+                                TextButton(
+                                    onClick = {
+                                        client.copyClipboardToPc("item", entry.id)
+                                        statusBanner = "Copied to PC clipboard"
+                                    },
+                                    enabled = connected,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) { Text("To PC", fontSize = 11.sp, color = OneColors.TextSecondary) }
+                            }
+                        }
+
+                        if (entry.kind == "image") {
+                            val bmp = entry.imageId?.let { imageCache[it]?.second }
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = entry.text,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(140.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(OneColors.Canvas)
+                                )
+                            }
+                            Text(entry.text, fontSize = 12.sp, color = OneColors.TextSecondary)
+                        } else {
+                            Text(entry.text, fontSize = 13.sp, color = OneColors.TextPrimary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Notification Bridge
+        TonalCard {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Notification Bridge", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                        }
+                    },
+                    modifier = Modifier.height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) { Text("Phone Access", fontSize = 12.sp) }
+            }
+            Text(
+                "Grant Phone Access to forward Android notifications to PC, or push PC alerts via POST /api/notify.",
+                fontSize = 12.sp,
+                color = OneColors.TextSecondary
+            )
+            if (notifications.isEmpty()) {
+                Text("No bridged notifications yet.", fontSize = 12.5.sp, color = OneColors.TextMuted)
+            } else {
+                notifications.forEachIndexed { idx, n ->
+                    if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("${n.source} · ${n.app}", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.Accent)
+                            Text(n.timestamp, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                        }
+                        Text(n.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary)
+                        if (n.body.isNotEmpty()) {
+                            Text(n.body, fontSize = 12.sp, color = OneColors.TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

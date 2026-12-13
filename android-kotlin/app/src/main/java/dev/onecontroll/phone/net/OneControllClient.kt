@@ -36,6 +36,8 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,7 +48,77 @@ const val BIN_CAMERA_JPEG: Byte = 0x02
 const val BIN_MIC_PCM16: Byte = 0x03
 
 data class DiscoveredPc(val pcName: String, val ip: String, val port: Int)
-data class SavedPc(val pcName: String, val ip: String, val port: Int, val token: String)
+data class SavedPc(val pcName: String, val ip: String, val port: Int, val token: String, val mac: String = "")
+data class AppAudioSession(val pid: Int, val name: String, val volume: Int, val muted: Boolean)
+data class RemoteProcess(val pid: Int, val name: String, val cpuPercent: Float, val memoryMb: Int)
+data class AiCodingSession(
+    val id: String,
+    val tool: String,
+    val title: String,
+    val model: String,
+    val status: String,
+    val detail: String,
+    val updatedAgo: String,
+)
+data class AiApprovalRequest(
+    val id: String,
+    val tool: String,
+    val title: String,
+    val detail: String,
+    val createdAt: String,
+)
+data class AiModelOption(
+    val id: String,
+    val label: String,
+    val tool: String,
+)
+data class AiPromptResult(
+    val id: String,
+    val tool: String,
+    val model: String,
+    val effort: String,
+    val prompt: String,
+    val status: String,
+    val summary: String,
+    val rawOutput: String,
+    val durationMs: Long,
+    val createdAt: String,
+    val storedAt: String = "",
+    val attachments: List<String> = emptyList(),
+)
+data class ClipboardEntry(
+    val id: String = "",
+    val kind: String = "text",
+    val text: String,
+    val imageId: String? = null,
+    val source: String,
+    val timestamp: String,
+)
+data class PcDrive(
+    val mount: String,
+    val label: String,
+    val fsType: String,
+    val freeBytes: Long,
+    val totalBytes: Long,
+)
+data class PcShortcut(val name: String, val path: String)
+data class PcFsEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val sizeBytes: Long,
+    val modifiedMs: Long,
+    val ext: String,
+    val kind: String,
+)
+data class NotificationItem(
+    val id: String,
+    val source: String,
+    val app: String,
+    val title: String,
+    val body: String,
+    val timestamp: String,
+)
 data class RemoteCommand(
     val id: String,
     val name: String,
@@ -71,6 +143,19 @@ data class DiskStatItem(
     val percent: Float,
 )
 
+data class RemoteAiTracker(
+    val id: String,
+    val name: String,
+    val provider: String,
+    val remaining: Float,
+    val total: Float,
+    val unit: String,
+    val live: Boolean,
+    val updatedAtMs: Long,
+    val status: String,
+    val error: String?,
+)
+
 data class SystemStats(
     val cpuName: String = "CPU",
     val cpuPercent: Float = 0f,
@@ -90,6 +175,8 @@ data class SystemStats(
     val disks: List<DiskStatItem> = emptyList(),
     val netDownKbps: Float = 0f,
     val netUpKbps: Float = 0f,
+    val pingMs: Float? = null,
+    val uptimeSecs: Long = 0L,
 )
 
 class OneControllClient(private val context: Context) {
@@ -119,16 +206,50 @@ class OneControllClient(private val context: Context) {
     private val _screenFrame = MutableStateFlow<Bitmap?>(null)
     val screenFrame = _screenFrame.asStateFlow()
 
-    // Dedicated latest-frame-only decoder so OkHttp's WebSocket reader thread NEVER stalls!
+    // Dedicated latest-frame-only decoder with 2-slot double-buffered mutable RGB_565 Bitmap reuse
+    // (eliminates ~800 KB-1.8 MB per-frame GC allocations while keeping Compose thread-safe!)
     private val pendingScreenBytes = AtomicReference<ByteArray?>(null)
     private val decodeScheduled = AtomicBoolean(false)
     private val decodeExecutor = Executors.newSingleThreadExecutor()
-    private val fastDecodeOpts = BitmapFactory.Options().apply {
-        inPreferredConfig = Bitmap.Config.RGB_565
+    private val bitmapPool = arrayOfNulls<Bitmap>(2)
+    private var bitmapPoolSlot = 0
+
+    private fun decodeScreenFrame(buf: ByteArray): Bitmap? {
+        val slot = bitmapPoolSlot
+        bitmapPoolSlot = (bitmapPoolSlot + 1) and 1
+        val reusable = bitmapPool[slot]
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+            inMutable = true
+            if (reusable != null && !reusable.isRecycled) {
+                inBitmap = reusable
+            }
+        }
+        val decoded = try {
+            BitmapFactory.decodeByteArray(buf, 1, buf.size - 1, opts)
+        } catch (_: IllegalArgumentException) {
+            // Resolution changed; allocate fresh mutable bitmap for this slot
+            val freshOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+                inMutable = true
+            }
+            BitmapFactory.decodeByteArray(buf, 1, buf.size - 1, freshOpts)
+        }
+        if (decoded != null) {
+            bitmapPool[slot] = decoded
+        }
+        return decoded
     }
 
     private val _streaming = MutableStateFlow(false)
     val streaming = _streaming.asStateFlow()
+
+    private val _streamFps = MutableStateFlow(0)
+    val streamFps = _streamFps.asStateFlow()
+    private var fpsWindowStartMs: Long = 0L
+    private var fpsFrameCounter: Int = 0
+
+    private var lastMonitorIndex: Int = 0
 
     private val _monitorCount = MutableStateFlow(1)
     val monitorCount = _monitorCount.asStateFlow()
@@ -150,6 +271,50 @@ class OneControllClient(private val context: Context) {
 
     private val _systemStats = MutableStateFlow(SystemStats())
     val systemStats = _systemStats.asStateFlow()
+
+    private val _remoteAiTrackers = MutableStateFlow<List<RemoteAiTracker>>(emptyList())
+    val remoteAiTrackers = _remoteAiTrackers.asStateFlow()
+
+    private val _audioSessions = MutableStateFlow<List<AppAudioSession>>(emptyList())
+    val audioSessions = _audioSessions.asStateFlow()
+
+    private val _processes = MutableStateFlow<List<RemoteProcess>>(emptyList())
+    val processes = _processes.asStateFlow()
+
+    private val _aiCodingSessions = MutableStateFlow<List<AiCodingSession>>(emptyList())
+    val aiCodingSessions = _aiCodingSessions.asStateFlow()
+
+    private val _aiApprovals = MutableStateFlow<List<AiApprovalRequest>>(emptyList())
+    val aiApprovals = _aiApprovals.asStateFlow()
+
+    private val _aiPromptResults = MutableStateFlow<List<AiPromptResult>>(emptyList())
+    val aiPromptResults = _aiPromptResults.asStateFlow()
+
+    private val _aiHooksStatus = MutableStateFlow("Not checked yet")
+    val aiHooksStatus = _aiHooksStatus.asStateFlow()
+
+    private val _aiAvailableModels = MutableStateFlow<List<AiModelOption>>(emptyList())
+    val aiAvailableModels = _aiAvailableModels.asStateFlow()
+
+    private val notifiedApprovalIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val notifiedPromptIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    @Volatile
+    var onNewAiApproval: ((AiApprovalRequest) -> Unit)? = null
+    @Volatile
+    var onAiPromptFinished: ((AiPromptResult) -> Unit)? = null
+
+    private val _clipboardHistory = MutableStateFlow<List<ClipboardEntry>>(emptyList())
+    val clipboardHistory = _clipboardHistory.asStateFlow()
+
+    private val _notifications = MutableStateFlow<List<NotificationItem>>(emptyList())
+    val notifications = _notifications.asStateFlow()
+
+    private val _usbConnected = MutableStateFlow(false)
+    val usbConnected = _usbConnected.asStateFlow()
+
+    private val _transportMode = MutableStateFlow("Wi-Fi")
+    val transportMode = _transportMode.asStateFlow()
 
     private val _volumeLevel = MutableStateFlow(50)
     val volumeLevel = _volumeLevel.asStateFlow()
@@ -176,6 +341,7 @@ class OneControllClient(private val context: Context) {
                         ip = o.getString("ip"),
                         port = o.optInt("port", 7878),
                         token = o.getString("token"),
+                        mac = o.optString("mac", ""),
                     )
                 )
             }
@@ -192,6 +358,7 @@ class OneControllClient(private val context: Context) {
                     .put("ip", pc.ip)
                     .put("port", pc.port)
                     .put("token", pc.token)
+                    .put("mac", pc.mac)
             )
         }
         prefs.edit().putString("saved_pcs", arr.toString()).apply()
@@ -286,6 +453,7 @@ class OneControllClient(private val context: Context) {
         currentIp = ip
         currentPort = port
         currentToken = token
+        _transportMode.value = if (ip == "127.0.0.1" || ip == "localhost") "USB" else if (ip.startsWith("100.")) "Tailscale" else "Wi-Fi"
 
         val req = Request.Builder()
             .url("ws://$ip:$port/ws?token=$token")
@@ -366,6 +534,159 @@ class OneControllClient(private val context: Context) {
                         "error" -> {
                             _toasts.tryEmit(json.optString("message", "PC error"))
                         }
+                        "ai_trackers" -> {
+                            val arr = json.optJSONArray("trackers") ?: JSONArray()
+                            val list = mutableListOf<RemoteAiTracker>()
+                            for (i in 0 until arr.length()) {
+                                val t = arr.getJSONObject(i)
+                                list.add(
+                                    RemoteAiTracker(
+                                        id = t.optString("id", "ai-$i"),
+                                        name = t.optString("name", "AI Tracker"),
+                                        provider = t.optString("provider", "custom"),
+                                        remaining = t.optDouble("remaining", 0.0).toFloat(),
+                                        total = t.optDouble("total", 100.0).toFloat().coerceAtLeast(1f),
+                                        unit = t.optString("unit", "credits"),
+                                        live = t.optBoolean("live", false),
+                                        updatedAtMs = t.optLong("updated_at_ms", 0L),
+                                        status = t.optString("status", ""),
+                                        error = if (t.isNull("error")) null else t.optString("error"),
+                                    )
+                                )
+                            }
+                            _remoteAiTrackers.value = list
+                        }
+                        "audio_sessions" -> {
+                            val arr = json.optJSONArray("sessions") ?: JSONArray()
+                            _audioSessions.value = List(arr.length()) { i ->
+                                val s = arr.getJSONObject(i)
+                                AppAudioSession(
+                                    pid = s.optInt("pid", 0),
+                                    name = s.optString("name", "App"),
+                                    volume = s.optInt("volume", 100),
+                                    muted = s.optBoolean("muted", false),
+                                )
+                            }
+                        }
+                        "processes" -> {
+                            val arr = json.optJSONArray("processes") ?: JSONArray()
+                            _processes.value = List(arr.length()) { i ->
+                                val p = arr.getJSONObject(i)
+                                RemoteProcess(
+                                    pid = p.optInt("pid", 0),
+                                    name = p.optString("name", "proc"),
+                                    cpuPercent = p.optDouble("cpu_percent", 0.0).toFloat(),
+                                    memoryMb = p.optInt("memory_mb", 0),
+                                )
+                            }
+                        }
+                        "ai_coding" -> {
+                            val sArr = json.optJSONArray("sessions") ?: JSONArray()
+                            _aiCodingSessions.value = List(sArr.length()) { i ->
+                                val s = sArr.getJSONObject(i)
+                                AiCodingSession(
+                                    id = s.optString("id", "s-$i"),
+                                    tool = s.optString("tool", "AI"),
+                                    title = s.optString("title", ""),
+                                    model = s.optString("model", ""),
+                                    status = s.optString("status", "recent"),
+                                    detail = s.optString("detail", ""),
+                                    updatedAgo = s.optString("updated_ago", ""),
+                                )
+                            }
+                            val aArr = json.optJSONArray("approvals") ?: JSONArray()
+                            val newApprovals = List(aArr.length()) { i ->
+                                val a = aArr.getJSONObject(i)
+                                AiApprovalRequest(
+                                    id = a.optString("id", "a-$i"),
+                                    tool = a.optString("tool", "AI Agent"),
+                                    title = a.optString("title", ""),
+                                    detail = a.optString("detail", ""),
+                                    createdAt = a.optString("created_at", ""),
+                                )
+                            }
+                            _aiApprovals.value = newApprovals
+                            newApprovals.forEach { apr ->
+                                if (notifiedApprovalIds.add(apr.id)) {
+                                    onNewAiApproval?.invoke(apr)
+                                }
+                            }
+
+                            val pArr = json.optJSONArray("prompts") ?: JSONArray()
+                            val newPrompts = List(pArr.length()) { i ->
+                                val p = pArr.getJSONObject(i)
+                                val attArr = p.optJSONArray("attachments")
+                                val atts = if (attArr != null) {
+                                    List(attArr.length()) { j -> attArr.optString(j, "") }.filter { it.isNotBlank() }
+                                } else emptyList()
+                                AiPromptResult(
+                                    id = p.optString("id", "p-$i"),
+                                    tool = p.optString("tool", "AI"),
+                                    model = p.optString("model", ""),
+                                    effort = p.optString("effort", ""),
+                                    prompt = p.optString("prompt", ""),
+                                    status = p.optString("status", "done"),
+                                    summary = p.optString("summary", ""),
+                                    rawOutput = p.optString("raw_output", ""),
+                                    durationMs = p.optLong("duration_ms", 0L),
+                                    createdAt = p.optString("created_at", ""),
+                                    storedAt = p.optString("stored_at", ""),
+                                    attachments = atts,
+                                )
+                            }
+                            _aiPromptResults.value = newPrompts
+                            newPrompts.forEach { pr ->
+                                if ((pr.status == "done" || pr.status == "error") && notifiedPromptIds.add(pr.id)) {
+                                    onAiPromptFinished?.invoke(pr)
+                                }
+                            }
+
+                            val hs = json.optString("hooks_status", "")
+                            if (hs.isNotBlank()) _aiHooksStatus.value = hs
+
+                            val mArr = json.optJSONArray("available_models")
+                            if (mArr != null) {
+                                _aiAvailableModels.value = List(mArr.length()) { i ->
+                                    val m = mArr.getJSONObject(i)
+                                    AiModelOption(
+                                        id = m.optString("id", ""),
+                                        label = m.optString("label", ""),
+                                        tool = m.optString("tool", ""),
+                                    )
+                                }.filter { it.id.isNotBlank() && it.label.isNotBlank() }
+                            }
+                        }
+                        "clipboard_history" -> {
+                            val arr = json.optJSONArray("items") ?: JSONArray()
+                            _clipboardHistory.value = List(arr.length()) { i ->
+                                val c = arr.getJSONObject(i)
+                                ClipboardEntry(
+                                    id = c.optString("id", "clip-$i"),
+                                    kind = c.optString("kind", "text"),
+                                    text = c.optString("text", ""),
+                                    imageId = c.optString("image_id", "").takeIf { it.isNotBlank() },
+                                    source = c.optString("source", "PC"),
+                                    timestamp = c.optString("timestamp", ""),
+                                )
+                            }
+                        }
+                        "notifications" -> {
+                            val arr = json.optJSONArray("items") ?: JSONArray()
+                            _notifications.value = List(arr.length()) { i ->
+                                val n = arr.getJSONObject(i)
+                                NotificationItem(
+                                    id = n.optString("id", "n-$i"),
+                                    source = n.optString("source", "PC"),
+                                    app = n.optString("app", "App"),
+                                    title = n.optString("title", ""),
+                                    body = n.optString("body", ""),
+                                    timestamp = n.optString("timestamp", ""),
+                                )
+                            }
+                        }
+                        "usb_status" -> {
+                            _usbConnected.value = json.optBoolean("connected", false)
+                        }
                         "system_stats" -> {
                             val diskList = mutableListOf<DiskStatItem>()
                             val dArr = json.optJSONArray("disks")
@@ -402,6 +723,8 @@ class OneControllClient(private val context: Context) {
                                 disks = diskList,
                                 netDownKbps = json.optDouble("net_down_kbps", 0.0).toFloat(),
                                 netUpKbps = json.optDouble("net_up_kbps", 0.0).toFloat(),
+                                pingMs = if (json.isNull("ping_ms")) null else json.optDouble("ping_ms").toFloat(),
+                                uptimeSecs = json.optLong("uptime_secs", 0L),
                             )
                         }
                     }
@@ -411,18 +734,28 @@ class OneControllClient(private val context: Context) {
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val arr = bytes.toByteArray()
                 if (arr.size > 1 && arr[0] == BIN_SCREEN_JPEG) {
-                    // Always keep ONLY the newest frame and ACK immediately after scheduling decode
+                    // Always keep ONLY the newest frame and pipeline ACK before decode so the PC
+                    // transmits frame N+1 in parallel while Android decodes frame N!
                     pendingScreenBytes.set(arr)
                     if (decodeScheduled.compareAndSet(false, true)) {
                         decodeExecutor.execute {
                             try {
                                 while (true) {
                                     val latest = pendingScreenBytes.getAndSet(null) ?: break
-                                    val bmp = BitmapFactory.decodeByteArray(latest, 1, latest.size - 1, fastDecodeOpts)
+                                    webSocket.send("""{"type":"screen_ack"}""")
+                                    val bmp = decodeScreenFrame(latest)
                                     if (bmp != null) {
                                         _screenFrame.value = bmp
+                                        val now = System.currentTimeMillis()
+                                        if (fpsWindowStartMs == 0L) fpsWindowStartMs = now
+                                        fpsFrameCounter++
+                                        val elapsed = now - fpsWindowStartMs
+                                        if (elapsed >= 1000L) {
+                                            _streamFps.value = ((fpsFrameCounter * 1000L) / elapsed).toInt()
+                                            fpsFrameCounter = 0
+                                            fpsWindowStartMs = now
+                                        }
                                     }
-                                    webSocket.send("""{"type":"screen_ack"}""")
                                 }
                             } finally {
                                 decodeScheduled.set(false)
@@ -431,9 +764,9 @@ class OneControllClient(private val context: Context) {
                                         try {
                                             val latest = pendingScreenBytes.getAndSet(null)
                                             if (latest != null) {
-                                                val bmp = BitmapFactory.decodeByteArray(latest, 1, latest.size - 1, fastDecodeOpts)
-                                                if (bmp != null) _screenFrame.value = bmp
                                                 webSocket.send("""{"type":"screen_ack"}""")
+                                                val bmp = decodeScreenFrame(latest)
+                                                if (bmp != null) _screenFrame.value = bmp
                                             }
                                         } finally {
                                             decodeScheduled.set(false)
@@ -478,10 +811,15 @@ class OneControllClient(private val context: Context) {
         ws?.send(obj.toString())
     }
 
+    fun canSendCameraFrame(): Boolean {
+        val socket = ws ?: return false
+        // Cap at ~1 frame in flight (96 KB) so stale frames drop on the phone instead of queuing in TCP
+        return socket.queueSize() <= 96_000L
+    }
+
     fun sendBinary(prefix: Byte, payload: ByteArray, length: Int = payload.size): Boolean {
         val socket = ws ?: return false
-        // Tight backpressure for camera (48 KB = max 1 frame in flight) so pings & control never starve
-        val limit = if (prefix == BIN_CAMERA_JPEG) 48_000L else 128_000L
+        val limit = if (prefix == BIN_CAMERA_JPEG) 96_000L else 128_000L
         if (socket.queueSize() > limit) return false
         val framed = ByteArray(length + 1)
         framed[0] = prefix
@@ -530,8 +868,16 @@ class OneControllClient(private val context: Context) {
         maxWidth: Int = 960,
         monitorIndex: Int = 0,
     ) {
+        val switchedMonitor = monitorIndex != lastMonitorIndex
+        lastMonitorIndex = monitorIndex
         _streaming.value = enabled
-        if (!enabled) _screenFrame.value = null
+        if (!enabled || switchedMonitor) {
+            pendingScreenBytes.set(null)
+            _screenFrame.value = null
+            _streamFps.value = 0
+            fpsFrameCounter = 0
+            fpsWindowStartMs = 0L
+        }
         sendJson(
             JSONObject()
                 .put("type", "set_screen_share")
@@ -567,6 +913,246 @@ class OneControllClient(private val context: Context) {
             .put("enabled", enabled)
             .put("interval_ms", intervalMs)
     )
+
+    fun requestAiTrackers() = sendJson(JSONObject().put("type", "request_ai_trackers"))
+
+    fun refreshAiTrackers() = sendJson(JSONObject().put("type", "refresh_ai_trackers"))
+
+    fun upsertAiTracker(
+        id: String,
+        name: String,
+        provider: String,
+        apiKey: String = "",
+        endpointUrl: String = "",
+        remainingPath: String = "",
+        totalPath: String = "",
+        totalBudget: Float = 100f,
+        unit: String = "$",
+    ) = sendJson(
+        JSONObject()
+            .put("type", "upsert_ai_tracker")
+            .put(
+                "config",
+                JSONObject()
+                    .put("id", id)
+                    .put("name", name)
+                    .put("provider", provider)
+                    .put("api_key", apiKey)
+                    .put("endpoint_url", endpointUrl)
+                    .put("remaining_path", remainingPath)
+                    .put("total_path", totalPath)
+                    .put("total_budget", totalBudget.toDouble())
+                    .put("unit", unit)
+                    .put("enabled", true)
+            )
+    )
+
+    fun deleteAiTracker(id: String) = sendJson(
+        JSONObject()
+            .put("type", "delete_ai_tracker")
+            .put("id", id)
+    )
+
+    fun requestAudioSessions() = sendJson(JSONObject().put("type", "request_audio_sessions"))
+    fun setAppVolume(pid: Int, level: Int) = sendJson(
+        JSONObject().put("type", "set_app_volume").put("pid", pid).put("level", level.coerceIn(0, 100))
+    )
+    fun setAppMute(pid: Int, muted: Boolean) = sendJson(
+        JSONObject().put("type", "set_app_mute").put("pid", pid).put("muted", muted)
+    )
+
+    fun requestProcesses() = sendJson(JSONObject().put("type", "request_processes"))
+    fun killProcess(pid: Int) = sendJson(JSONObject().put("type", "kill_process").put("pid", pid))
+
+    fun requestAiCoding() = sendJson(JSONObject().put("type", "request_ai_coding"))
+    fun respondAiApproval(id: String, decision: String, replyText: String? = null) {
+        val obj = JSONObject()
+            .put("type", "respond_ai_approval")
+            .put("id", id)
+            .put("decision", decision)
+        if (!replyText.isNullOrBlank()) obj.put("reply_text", replyText)
+        sendJson(obj)
+    }
+    fun runAiPrompt(
+        tool: String,
+        prompt: String,
+        cwd: String? = null,
+        model: String? = null,
+        effort: String = "medium",
+        attachments: List<String> = emptyList(),
+    ) {
+        val obj = JSONObject()
+            .put("type", "run_ai_prompt")
+            .put("tool", tool)
+            .put("prompt", prompt)
+            .put("effort", effort)
+        if (!model.isNullOrBlank() && model != "default") obj.put("model", model)
+        if (!cwd.isNullOrBlank()) obj.put("cwd", cwd)
+        if (attachments.isNotEmpty()) {
+            val arr = JSONArray()
+            attachments.forEach { arr.put(it) }
+            obj.put("attachments", arr)
+        }
+        sendJson(obj)
+    }
+    fun deleteAiPrompt(id: String) =
+        sendJson(JSONObject().put("type", "delete_ai_prompt").put("id", id))
+    fun clearAiPrompts() =
+        sendJson(JSONObject().put("type", "clear_ai_prompts"))
+    fun installAiHooks() = sendJson(JSONObject().put("type", "install_ai_hooks"))
+    fun testAiApproval() = sendJson(JSONObject().put("type", "test_ai_approval"))
+
+    fun requestClipboardHistory() = sendJson(JSONObject().put("type", "request_clipboard_history"))
+    fun copyClipboardToPc(mode: String, id: String? = null) {
+        val obj = JSONObject()
+            .put("type", "copy_clipboard_to_pc")
+            .put("mode", mode)
+        if (!id.isNullOrBlank()) obj.put("id", id)
+        sendJson(obj)
+    }
+
+    suspend fun uploadAiAttachment(uri: Uri): Pair<String, String>? = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext null
+        try {
+            val resolver = context.contentResolver
+            val (fileName, _) = queryFileMeta(resolver, uri)
+            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
+            val body = bytes.toRequestBody(mime.toMediaType())
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", fileName, body)
+                .build()
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/ai-attachment")
+                .header("x-onecontroll-token", currentToken)
+                .post(multipart)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val j = JSONObject(resp.body?.string() ?: return@withContext null)
+                val pcPath = j.optString("path", "")
+                val name = j.optString("name", fileName)
+                if (pcPath.isNotBlank()) Pair(pcPath, name) else null
+            }
+        } catch (e: Exception) {
+            _toasts.tryEmit("Attachment upload failed: ${e.message}")
+            null
+        }
+    }
+
+    suspend fun uploadClipboardImage(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext false
+        try {
+            val resolver = context.contentResolver
+            val (fileName, _) = queryFileMeta(resolver, uri)
+            val mime = resolver.getType(uri) ?: "image/png"
+            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext false
+            val body = bytes.toRequestBody(mime.toMediaType())
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", fileName, body)
+                .build()
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/clipboard/image")
+                .header("x-onecontroll-token", currentToken)
+                .post(multipart)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    _toasts.tryEmit("Image copied to PC clipboard")
+                    true
+                } else {
+                    _toasts.tryEmit("Image sync failed (${resp.code})")
+                    false
+                }
+            }
+        } catch (e: Exception) {
+            _toasts.tryEmit("Image sync failed: ${e.message}")
+            false
+        }
+    }
+
+    suspend fun fetchClipboardImageBytes(imageId: String): ByteArray? = withContext(Dispatchers.IO) {
+        if (!_connected.value || imageId.isBlank()) return@withContext null
+        try {
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/clipboard/image/$imageId")
+                .header("x-onecontroll-token", currentToken)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes() else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun copyImageBytesToPhoneClipboard(bytes: ByteArray, fileName: String): Boolean {
+        return try {
+            val dir = java.io.File(context.cacheDir, "clip").apply { mkdirs() }
+            val file = java.io.File(dir, "$fileName.png")
+            file.writeBytes(bytes)
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newUri(context.contentResolver, "Image", uri))
+            _toasts.tryEmit("Image copied to phone clipboard")
+            true
+        } catch (e: Exception) {
+            _toasts.tryEmit("Copy image failed: ${e.message}")
+            false
+        }
+    }
+    fun requestNotifications() = sendJson(JSONObject().put("type", "request_notifications"))
+    fun pushNotification(app: String, title: String, body: String) = sendJson(
+        JSONObject()
+            .put("type", "push_notification")
+            .put("app", app)
+            .put("title", title)
+            .put("body", body)
+    )
+
+    /**
+     * Seamless USB <-> Wi-Fi / Tailscale connect:
+     * Probes `127.0.0.1:<port>` (USB adb reverse) first; falls back to saved LAN/Tailscale IP.
+     */
+    suspend fun smartConnect(pc: SavedPc) = withContext(Dispatchers.IO) {
+        val usbAvailable = runCatching {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", pc.port), 300)
+                true
+            }
+        }.getOrDefault(false)
+        val targetIp = if (usbAvailable) "127.0.0.1" else pc.ip
+        connect(targetIp, pc.port, pc.token, pc.pcName)
+    }
+
+    fun updatePcMac(ip: String, port: Int, mac: String) {
+        val updated = _savedPcs.value.map {
+            if (it.ip == ip && it.port == port) it.copy(mac = mac.trim()) else it
+        }
+        persistSavedPcs(updated)
+    }
+
+    suspend fun sendWakeOnLan(macRaw: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val hex = macRaw.replace(":", "").replace("-", "").trim()
+            require(hex.length == 12) { "Invalid MAC address (expected AA:BB:CC:DD:EE:FF)" }
+            val macBytes = ByteArray(6) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            val packet = ByteArray(6 + 16 * 6)
+            for (i in 0 until 6) packet[i] = 0xFF.toByte()
+            for (i in 0 until 16) System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                sock.send(DatagramPacket(packet, packet.size, InetAddress.getByName("255.255.255.255"), 9))
+            }
+        }
+    }
 
     // Streaming File Share
     suspend fun refreshFiles() = withContext(Dispatchers.IO) {
@@ -730,6 +1316,224 @@ class OneControllClient(private val context: Context) {
             }
         }
         return name to size
+    }
+
+    // ------------------------------------------------------------------ Full PC File Explorer API
+
+    suspend fun fetchPcDrives(): Pair<List<PcDrive>, List<PcShortcut>> = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext emptyList<PcDrive>() to emptyList()
+        try {
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/fs/drives")
+                .header("x-onecontroll-token", currentToken)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext emptyList<PcDrive>() to emptyList()
+                val j = JSONObject(resp.body?.string() ?: return@withContext emptyList<PcDrive>() to emptyList())
+                val dArr = j.optJSONArray("drives") ?: JSONArray()
+                val drives = List(dArr.length()) { i ->
+                    val o = dArr.getJSONObject(i)
+                    PcDrive(
+                        mount = o.optString("mount", ""),
+                        label = o.optString("label", ""),
+                        fsType = o.optString("fs_type", ""),
+                        freeBytes = o.optLong("free_bytes", 0L),
+                        totalBytes = o.optLong("total_bytes", 0L),
+                    )
+                }
+                val sArr = j.optJSONArray("shortcuts") ?: JSONArray()
+                val shortcuts = List(sArr.length()) { i ->
+                    val o = sArr.getJSONObject(i)
+                    PcShortcut(o.optString("name", ""), o.optString("path", ""))
+                }
+                drives to shortcuts
+            }
+        } catch (_: Exception) {
+            emptyList<PcDrive>() to emptyList()
+        }
+    }
+
+    suspend fun listPcDir(
+        path: String,
+        query: String = "",
+        kind: String = "all",
+        sort: String = "name",
+        desc: Boolean = false,
+    ): Triple<String, String?, List<PcFsEntry>>? = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext null
+        try {
+            val url = buildString {
+                append("http://$currentIp:$currentPort/api/fs/list?path=${Uri.encode(path)}")
+                if (query.isNotBlank()) append("&query=${Uri.encode(query)}")
+                if (kind.isNotBlank() && kind != "all") append("&kind=${Uri.encode(kind)}")
+                append("&sort=${Uri.encode(sort)}&desc=$desc")
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("x-onecontroll-token", currentToken)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val j = JSONObject(resp.body?.string() ?: return@withContext null)
+                val resolvedPath = j.optString("path", path)
+                val parent = if (j.isNull("parent")) null else j.optString("parent", "").takeIf { it.isNotBlank() }
+                val arr = j.optJSONArray("entries") ?: JSONArray()
+                val entries = List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    PcFsEntry(
+                        name = o.optString("name", ""),
+                        path = o.optString("path", ""),
+                        isDir = o.optBoolean("is_dir", false),
+                        sizeBytes = o.optLong("size_bytes", 0L),
+                        modifiedMs = o.optLong("modified_ms", 0L),
+                        ext = o.optString("ext", ""),
+                        kind = o.optString("kind", "file"),
+                    )
+                }
+                Triple(resolvedPath, parent, entries)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun fsPostJson(endpoint: String, body: JSONObject): String? = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext "Not connected"
+        try {
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/fs/$endpoint")
+                .header("x-onecontroll-token", currentToken)
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) null
+                else resp.body?.string()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+            }
+        } catch (e: Exception) {
+            e.message ?: "Request failed"
+        }
+    }
+
+    suspend fun fsMkdir(dirPath: String, name: String): String? =
+        fsPostJson("mkdir", JSONObject().put("path", dirPath).put("name", name))
+
+    suspend fun fsRename(fullPath: String, newName: String): String? =
+        fsPostJson("rename", JSONObject().put("path", fullPath).put("new_name", newName))
+
+    suspend fun fsDelete(paths: List<String>): String? {
+        val arr = JSONArray().apply { paths.forEach { put(it) } }
+        return fsPostJson("delete", JSONObject().put("paths", arr))
+    }
+
+    suspend fun fsCopy(sources: List<String>, destDir: String): String? {
+        val arr = JSONArray().apply { sources.forEach { put(it) } }
+        return fsPostJson("copy", JSONObject().put("sources", arr).put("dest_dir", destDir))
+    }
+
+    suspend fun fsMove(sources: List<String>, destDir: String): String? {
+        val arr = JSONArray().apply { sources.forEach { put(it) } }
+        return fsPostJson("move", JSONObject().put("sources", arr).put("dest_dir", destDir))
+    }
+
+    suspend fun fsOpenOnPc(fullPath: String): String? =
+        fsPostJson("open", JSONObject().put("path", fullPath))
+
+    suspend fun fsDownloadFile(fullPath: String, filename: String) = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext
+        _transfer.value = TransferProgress(filename, "Downloading", 0f, true)
+        try {
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/fs/download?path=${Uri.encode(fullPath)}")
+                .header("x-onecontroll-token", currentToken)
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    _toasts.tryEmit("Download failed (${resp.code})")
+                    return@withContext
+                }
+                val body = resp.body ?: return@withContext
+                val total = body.contentLength()
+                val input = body.byteStream()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/OneControll")
+                    }
+                    val outUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw Exception("Cannot create file in Downloads")
+                    context.contentResolver.openOutputStream(outUri)?.use { out ->
+                        copyWithProgress(input, out, total, filename)
+                    }
+                } else {
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OneControll")
+                    dir.mkdirs()
+                    FileOutputStream(File(dir, filename)).use { out ->
+                        copyWithProgress(input, out, total, filename)
+                    }
+                }
+                _toasts.tryEmit("Saved $filename to Downloads/OneControll")
+            }
+        } catch (e: Exception) {
+            _toasts.tryEmit("Download error: ${e.message}")
+        } finally {
+            _transfer.value = null
+        }
+    }
+
+    suspend fun fsUploadUriToDir(uri: Uri, targetDir: String) = withContext(Dispatchers.IO) {
+        if (!_connected.value) return@withContext
+        val resolver = context.contentResolver
+        val (fileName, fileSize) = queryFileMeta(resolver, uri)
+        _transfer.value = TransferProgress(fileName, "Uploading", 0f, true)
+        try {
+            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            val progressBody = object : RequestBody() {
+                override fun contentType(): MediaType = mime.toMediaType()
+                override fun contentLength(): Long = if (fileSize > 0) fileSize else -1L
+                override fun writeTo(sink: BufferedSink) {
+                    resolver.openInputStream(uri)?.use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var uploaded = 0L
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            sink.write(buffer, 0, read)
+                            uploaded += read
+                            if (fileSize > 0) {
+                                _transfer.value = TransferProgress(
+                                    fileName,
+                                    "Uploading",
+                                    (uploaded.toFloat() / fileSize).coerceIn(0f, 1f),
+                                    true
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val multipart = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", fileName, progressBody)
+                .build()
+            val req = Request.Builder()
+                .url("http://$currentIp:$currentPort/api/fs/upload?dir=${Uri.encode(targetDir)}")
+                .header("x-onecontroll-token", currentToken)
+                .post(multipart)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    _toasts.tryEmit("Uploaded $fileName")
+                } else {
+                    _toasts.tryEmit("Upload failed (${resp.code})")
+                }
+            }
+        } catch (e: Exception) {
+            _toasts.tryEmit("Upload error: ${e.message}")
+        } finally {
+            _transfer.value = null
+        }
     }
 }
 

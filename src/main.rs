@@ -1,10 +1,14 @@
 // Prevent console window in addition to Slint window in Windows release builds when, e.g., starting the app via file manager. Ignored on other platforms.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_coding;
+mod ai_quotas;
+mod ai_trackers;
 mod audio_vol;
 mod commands;
 mod config;
 mod desktop2;
+mod files_api;
 mod input;
 mod media;
 mod pairing;
@@ -12,6 +16,7 @@ mod protocol;
 mod screen;
 mod server;
 mod stats;
+mod usb_watchdog;
 mod vcam;
 mod vdisplay;
 
@@ -167,6 +172,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         });
 
+    let ai_mgr = Arc::new(ai_trackers::AiTrackerManager::new(cfg.ai_trackers.clone()));
+    let ai_coding_mgr = Arc::new(ai_coding::AiCodingManager::new());
+    let usb_wd = Arc::new(usb_watchdog::UsbWatchdog::new());
+    let (clip_hist_tx, _) = tokio::sync::watch::channel(Vec::new());
+    let (notif_tx, _) = tokio::sync::watch::channel(Vec::new());
+
     let state = Arc::new(HostState {
         pc_name: pairing::detect_pc_name(),
         lan_ip: pairing::detect_lan_ip(),
@@ -178,6 +189,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         screen: screen_streamer,
         media: MediaReceiver::new(camera_preview_notify),
         stats: StatsMonitor::new(),
+        ai_trackers: ai_mgr,
+        ai_coding: ai_coding_mgr,
+        usb_watchdog: usb_wd,
+        clipboard_history: Mutex::new(Vec::new()),
+        clipboard_history_tx: clip_hist_tx,
+        notifications: Mutex::new(Vec::new()),
+        notifications_tx: notif_tx,
         vdisplay: vdisplay::VirtualDisplayManager::new(),
         desktop2_isolated_input: AtomicBool::new(true),
         clipboard_tx,

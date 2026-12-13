@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ mod win {
     pub const WM_MBUTTONDOWN: u32 = 0x0207;
     pub const WM_MBUTTONUP: u32 = 0x0208;
     pub const WM_MOUSEWHEEL: u32 = 0x020A;
+    pub const WM_MOUSEHWHEEL: u32 = 0x020E;
     pub const WM_KEYDOWN: u32 = 0x0100;
     pub const WM_KEYUP: u32 = 0x0101;
     pub const WM_CHAR: u32 = 0x0102;
@@ -141,6 +142,98 @@ mod win {
 
 /// Remembers the last Desktop 2 window interacted with so typing & shortcuts go straight to it.
 static LAST_D2_HWND: AtomicUsize = AtomicUsize::new(0);
+static D2_DRAG_HWND: AtomicUsize = AtomicUsize::new(0);
+static D2_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+static LAST_D2_SCREEN_X: AtomicI32 = AtomicI32::new(0);
+static LAST_D2_SCREEN_Y: AtomicI32 = AtomicI32::new(0);
+static TAP_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns the topmost visible window currently located on Desktop 2.
+#[cfg(windows)]
+fn topmost_desktop2_hwnd() -> Option<*mut c_void> {
+    if ScreenStreamer::monitor_count() < 2 {
+        return None;
+    }
+    list_windows()
+        .into_iter()
+        .find(|w| w.on_desktop2)
+        .map(|w| w.hwnd as usize as *mut c_void)
+}
+
+/// Checks whether a window's center currently lies on Desktop 2.
+#[cfg(windows)]
+fn is_hwnd_on_desktop2(hwnd: *mut c_void) -> bool {
+    if ScreenStreamer::monitor_count() < 2 || hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut r = win::Rect::default();
+        if win::GetWindowRect(hwnd, &mut r) == 0 {
+            return false;
+        }
+        let cx = r.left + (r.right - r.left) / 2;
+        let cy = r.top + (r.bottom - r.top) / 2;
+        let (dx, dy, dw, dh) = ScreenStreamer::monitor_bounds(1);
+        cx >= dx && cx < (dx + dw) && cy >= dy && cy < (dy + dh)
+    }
+}
+
+/// Watches for newly created windows for `watch_ms` and relocates any that appear on Desktop 1
+/// straight onto Desktop 2, while restoring `prev_fg` on Desktop 1.
+#[cfg(windows)]
+fn spawn_new_window_relocator(
+    before: HashSet<u64>,
+    prev_fg: usize,
+    watch_ms: u64,
+    clear_tap_flag: bool,
+) {
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(watch_ms);
+        let mut relocated: Vec<(u64, Instant)> = Vec::new();
+        let mut seen: HashSet<u64> = before;
+
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(80));
+            if ScreenStreamer::monitor_count() < 2 {
+                break;
+            }
+            let current = list_windows();
+            for w in current {
+                if !seen.contains(&w.hwnd) {
+                    seen.insert(w.hwnd);
+                    if !w.on_desktop2 {
+                        let _ = move_window_to_monitor(w.hwnd, 1);
+                    }
+                    relocated.push((w.hwnd, Instant::now() + Duration::from_millis(1600)));
+                    if prev_fg != 0 {
+                        unsafe {
+                            let fg = prev_fg as *mut c_void;
+                            if win::IsWindow(fg) != 0 && !is_hwnd_on_desktop2(fg) {
+                                win::SetForegroundWindow(fg);
+                            }
+                        }
+                    }
+                }
+            }
+            // Re-verify recently relocated windows in case an app restores its saved position on Desktop 1
+            let now = Instant::now();
+            relocated.retain(|(hwnd_val, until)| {
+                if now >= *until {
+                    return false;
+                }
+                let h = *hwnd_val as usize as *mut c_void;
+                if unsafe { win::IsWindow(h) != 0 } && !is_hwnd_on_desktop2(h) {
+                    let _ = move_window_to_monitor(*hwnd_val, 1);
+                }
+                true
+            });
+        }
+
+        if clear_tap_flag {
+            TAP_WATCHER_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    });
+}
 
 /// Lists visible user-facing top-level windows and tags whether each is currently on Desktop 2.
 pub fn list_windows() -> Vec<WindowInfo> {
@@ -303,6 +396,9 @@ pub fn launch_on_desktop2(app_cmd: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("App command cannot be empty".into());
     }
+    if ScreenStreamer::monitor_count() < 2 {
+        return Err("Desktop 2 is not active yet. Enable Desktop 2 first.".into());
+    }
 
     #[cfg(windows)]
     {
@@ -312,36 +408,31 @@ pub fn launch_on_desktop2(app_cmd: &str) -> Result<String, String> {
         let prev_fg = unsafe { win::GetForegroundWindow() } as usize;
         let before: HashSet<u64> = list_windows().into_iter().map(|w| w.hwnd).collect();
 
-        // Launch via shell so aliases like "notepad", "calc", "chrome", "msedge", "wt", "explorer" all work
-        let spawn_res = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        // For browsers, pass --new-window so they open a dedicated window on Desktop 2
+        // instead of adding a tab to an existing browser window on Desktop 1.
+        let lower = trimmed.to_lowercase();
+        let spawn_res = match lower.as_str() {
+            "chrome" | "msedge" | "brave" => std::process::Command::new("cmd")
+                .args(["/C", "start", "", &trimmed, "--new-window"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn(),
+            "firefox" => std::process::Command::new("cmd")
+                .args(["/C", "start", "", "firefox", "-new-window"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn(),
+            _ => std::process::Command::new("cmd")
+                .args(["/C", "start", "", &trimmed])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn(),
+        };
 
         if let Err(e) = spawn_res {
             return Err(format!("Failed to launch '{}': {}", trimmed, e));
         }
 
-        // Background watcher relocates the new window straight to Desktop 2 and restores Desktop 1 focus
-        thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(160));
-                let current = list_windows();
-                if let Some(new_win) = current.into_iter().find(|w| !before.contains(&w.hwnd)) {
-                    let _ = move_window_to_monitor(new_win.hwnd, 1);
-                    if prev_fg != 0 {
-                        unsafe {
-                            let fg = prev_fg as *mut c_void;
-                            if win::IsWindow(fg) != 0 {
-                                win::SetForegroundWindow(fg);
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        });
+        // Persistent multi-pass watcher relocates newly spawned windows straight onto Desktop 2
+        // and keeps them there even if the app tries to restore a saved Desktop 1 position.
+        spawn_new_window_relocator(before, prev_fg, 6000, false);
 
         Ok(format!("Launching '{}' on Desktop 2...", trimmed))
     }
@@ -352,33 +443,48 @@ pub fn launch_on_desktop2(app_cmd: &str) -> Result<String, String> {
     }
 }
 
-/// Finds the deepest child HWND at `(x_norm, y_norm)` on Desktop 2 and converts to client coords.
+/// Converts normalized `[0..1, 0..1]` Desktop 2 coordinates to virtual screen coordinates.
+/// Returns `None` if Desktop 2 does not exist (never resolves onto Desktop 1).
 #[cfg(windows)]
-fn resolve_d2_target(x_norm: f32, y_norm: f32) -> Option<(*mut c_void, win::Point, win::Point)> {
+fn desktop2_screen_point(x_norm: f32, y_norm: f32) -> Option<win::Point> {
+    if ScreenStreamer::monitor_count() < 2 {
+        return None;
+    }
     let (mx, my, mw, mh) = ScreenStreamer::monitor_bounds(1);
     let sx = mx + (x_norm.clamp(0.0, 1.0) * (mw - 1).max(1) as f32).round() as i32;
     let sy = my + (y_norm.clamp(0.0, 1.0) * (mh - 1).max(1) as f32).round() as i32;
-    let screen_pt = win::Point { x: sx, y: sy };
+    Some(win::Point { x: sx, y: sy })
+}
+
+/// Finds the deepest child HWND at `(x_norm, y_norm)` on Desktop 2 and converts to client coords.
+#[cfg(windows)]
+fn resolve_d2_target(x_norm: f32, y_norm: f32) -> Option<(*mut c_void, win::Point, win::Point)> {
+    let screen_pt = desktop2_screen_point(x_norm, y_norm)?;
 
     unsafe {
         let mut hwnd = win::WindowFromPoint(screen_pt);
         if hwnd.is_null() {
             return None;
         }
-        // Drill into immediate child control if present
+        // Drill recursively into deepest visible child control so modern apps receive input
         let mut client_pt = screen_pt;
         win::ScreenToClient(hwnd, &mut client_pt);
-        let child = win::ChildWindowFromPointEx(
-            hwnd,
-            client_pt,
-            win::CWP_SKIPINVISIBLE | win::CWP_SKIPTRANSPARENT,
-        );
-        if !child.is_null() && child != hwnd {
+        for _ in 0..8 {
+            let child = win::ChildWindowFromPointEx(
+                hwnd,
+                client_pt,
+                win::CWP_SKIPINVISIBLE | win::CWP_SKIPTRANSPARENT,
+            );
+            if child.is_null() || child == hwnd {
+                break;
+            }
             hwnd = child;
             client_pt = screen_pt;
             win::ScreenToClient(hwnd, &mut client_pt);
         }
         LAST_D2_HWND.store(hwnd as usize, Ordering::Relaxed);
+        LAST_D2_SCREEN_X.store(screen_pt.x, Ordering::Relaxed);
+        LAST_D2_SCREEN_Y.store(screen_pt.y, Ordering::Relaxed);
         Some((hwnd, client_pt, screen_pt))
     }
 }
@@ -390,6 +496,15 @@ pub fn isolated_tap(x_norm: f32, y_norm: f32, button: &str, double: bool) -> boo
         let Some((hwnd, pt, _)) = resolve_d2_target(x_norm, y_norm) else {
             return false;
         };
+
+        // If a Desktop 2 tap/double-click launches an app (e.g. taskbar or desktop icon),
+        // catch any new window that Windows opens on Desktop 1 and move it straight to Desktop 2.
+        if !TAP_WATCHER_ACTIVE.swap(true, Ordering::Relaxed) {
+            let prev_fg = unsafe { win::GetForegroundWindow() } as usize;
+            let before: HashSet<u64> = list_windows().into_iter().map(|w| w.hwnd).collect();
+            spawn_new_window_relocator(before, prev_fg, 2200, true);
+        }
+
         let lp = win::pack_lparam(pt.x, pt.y);
         unsafe {
             win::PostMessageW(hwnd, win::WM_MOUSEMOVE, 0, lp);
@@ -424,12 +539,33 @@ pub fn isolated_tap(x_norm: f32, y_norm: f32, button: &str, double: bool) -> boo
 pub fn isolated_move(x_norm: f32, y_norm: f32) -> bool {
     #[cfg(windows)]
     {
+        let dragging = D2_LEFT_DOWN.load(Ordering::Relaxed);
+        if dragging {
+            let raw = D2_DRAG_HWND.load(Ordering::Relaxed);
+            if raw != 0 {
+                let hwnd = raw as *mut c_void;
+                if let Some(screen_pt) = desktop2_screen_point(x_norm, y_norm) {
+                    unsafe {
+                        if win::IsWindow(hwnd) != 0 {
+                            let mut pt = screen_pt;
+                            win::ScreenToClient(hwnd, &mut pt);
+                            let lp = win::pack_lparam(pt.x, pt.y);
+                            win::PostMessageW(hwnd, win::WM_MOUSEMOVE, win::MK_LBUTTON, lp);
+                            LAST_D2_SCREEN_X.store(screen_pt.x, Ordering::Relaxed);
+                            LAST_D2_SCREEN_Y.store(screen_pt.y, Ordering::Relaxed);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         let Some((hwnd, pt, _)) = resolve_d2_target(x_norm, y_norm) else {
             return false;
         };
         let lp = win::pack_lparam(pt.x, pt.y);
+        let wp = if dragging { win::MK_LBUTTON } else { 0 };
         unsafe {
-            win::PostMessageW(hwnd, win::WM_MOUSEMOVE, 0, lp);
+            win::PostMessageW(hwnd, win::WM_MOUSEMOVE, wp, lp);
         }
         true
     }
@@ -447,9 +583,14 @@ pub fn isolated_down(x_norm: f32, y_norm: f32, button: &str) -> bool {
             return false;
         };
         let lp = win::pack_lparam(pt.x, pt.y);
+        let btn = button.to_lowercase();
+        if btn != "right" && btn != "middle" {
+            D2_LEFT_DOWN.store(true, Ordering::Relaxed);
+            D2_DRAG_HWND.store(hwnd as usize, Ordering::Relaxed);
+        }
         unsafe {
             win::PostMessageW(hwnd, win::WM_MOUSEMOVE, 0, lp);
-            match button.to_lowercase().as_str() {
+            match btn.as_str() {
                 "right" => win::PostMessageW(hwnd, win::WM_RBUTTONDOWN, win::MK_RBUTTON, lp),
                 "middle" => win::PostMessageW(hwnd, win::WM_MBUTTONDOWN, win::MK_MBUTTON, lp),
                 _ => win::PostMessageW(hwnd, win::WM_LBUTTONDOWN, win::MK_LBUTTON, lp),
@@ -467,12 +608,32 @@ pub fn isolated_down(x_norm: f32, y_norm: f32, button: &str) -> bool {
 pub fn isolated_up(x_norm: f32, y_norm: f32, button: &str) -> bool {
     #[cfg(windows)]
     {
+        let btn = button.to_lowercase();
+        let is_left = btn != "right" && btn != "middle";
+        if is_left {
+            D2_LEFT_DOWN.store(false, Ordering::Relaxed);
+            let raw = D2_DRAG_HWND.swap(0, Ordering::Relaxed);
+            if raw != 0 {
+                let hwnd = raw as *mut c_void;
+                if let Some(screen_pt) = desktop2_screen_point(x_norm, y_norm) {
+                    unsafe {
+                        if win::IsWindow(hwnd) != 0 {
+                            let mut pt = screen_pt;
+                            win::ScreenToClient(hwnd, &mut pt);
+                            let lp = win::pack_lparam(pt.x, pt.y);
+                            win::PostMessageW(hwnd, win::WM_LBUTTONUP, 0, lp);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         let Some((hwnd, pt, _)) = resolve_d2_target(x_norm, y_norm) else {
             return false;
         };
         let lp = win::pack_lparam(pt.x, pt.y);
         unsafe {
-            match button.to_lowercase().as_str() {
+            match btn.as_str() {
                 "right" => win::PostMessageW(hwnd, win::WM_RBUTTONUP, 0, lp),
                 "middle" => win::PostMessageW(hwnd, win::WM_MBUTTONUP, 0, lp),
                 _ => win::PostMessageW(hwnd, win::WM_LBUTTONUP, 0, lp),
@@ -487,47 +648,66 @@ pub fn isolated_up(x_norm: f32, y_norm: f32, button: &str) -> bool {
     }
 }
 
-pub fn isolated_scroll(dy: i32) -> bool {
+pub fn isolated_scroll(dx: i32, dy: i32) -> bool {
     #[cfg(windows)]
     {
-        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
-        if raw == 0 {
+        if ScreenStreamer::monitor_count() < 2 {
             return false;
         }
-        let hwnd = raw as *mut c_void;
+        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
+        let hwnd = if raw != 0 && unsafe { win::IsWindow(raw as *mut c_void) != 0 } {
+            raw as *mut c_void
+        } else if let Some(top) = topmost_desktop2_hwnd() {
+            LAST_D2_HWND.store(top as usize, Ordering::Relaxed);
+            top
+        } else {
+            return false;
+        };
         unsafe {
-            if win::IsWindow(hwnd) == 0 {
-                return false;
-            }
+            let mut sx = LAST_D2_SCREEN_X.load(Ordering::Relaxed);
+            let mut sy = LAST_D2_SCREEN_Y.load(Ordering::Relaxed);
             let (mx, my, mw, mh) = ScreenStreamer::monitor_bounds(1);
-            let lp = win::pack_lparam(mx + mw / 2, my + mh / 2);
-            let delta = (dy.clamp(-10, 10) * 120) as i16 as u16 as usize;
-            let wp = delta << 16;
-            win::PostMessageW(hwnd, win::WM_MOUSEWHEEL, wp, lp);
+            if sx < mx || sx >= mx + mw || sy < my || sy >= my + mh {
+                sx = mx + mw / 2;
+                sy = my + mh / 2;
+            }
+            let lp = win::pack_lparam(sx, sy);
+            if dy != 0 {
+                let delta = (dy.clamp(-10, 10) * 120) as i16 as u16 as usize;
+                win::PostMessageW(hwnd, win::WM_MOUSEWHEEL, delta << 16, lp);
+            }
+            if dx != 0 {
+                let delta = (dx.clamp(-10, 10) * 120) as i16 as u16 as usize;
+                win::PostMessageW(hwnd, win::WM_MOUSEHWHEEL, delta << 16, lp);
+            }
         }
         true
     }
     #[cfg(not(windows))]
     {
-        let _ = dy;
+        let _ = (dx, dy);
         false
     }
 }
 
-/// Sends Unicode characters directly to the last-interacted Desktop 2 window without stealing
-/// keyboard focus from Desktop 1.
+/// Sends Unicode characters directly to the last-interacted Desktop 2 window (or topmost Desktop 2
+/// window) without stealing keyboard focus from Desktop 1.
 pub fn isolated_type_text(text: &str) -> bool {
     #[cfg(windows)]
     {
-        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
-        if raw == 0 {
+        if ScreenStreamer::monitor_count() < 2 {
             return false;
         }
-        let hwnd = raw as *mut c_void;
+        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
+        let hwnd = if raw != 0 && unsafe { win::IsWindow(raw as *mut c_void) != 0 } {
+            raw as *mut c_void
+        } else if let Some(top) = topmost_desktop2_hwnd() {
+            LAST_D2_HWND.store(top as usize, Ordering::Relaxed);
+            top
+        } else {
+            return false;
+        };
         unsafe {
-            if win::IsWindow(hwnd) == 0 {
-                return false;
-            }
             for ch in text.encode_utf16() {
                 win::PostMessageW(hwnd, win::WM_CHAR, ch as usize, 1);
             }
@@ -541,15 +721,23 @@ pub fn isolated_type_text(text: &str) -> bool {
     }
 }
 
-/// Sends a virtual key directly to the last-interacted Desktop 2 window without stealing focus.
+/// Sends a virtual key directly to the last-interacted Desktop 2 window (or topmost Desktop 2
+/// window) without stealing focus from Desktop 1.
 pub fn isolated_key_press(key_name: &str) -> bool {
     #[cfg(windows)]
     {
-        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
-        if raw == 0 {
+        if ScreenStreamer::monitor_count() < 2 {
             return false;
         }
-        let hwnd = raw as *mut c_void;
+        let raw = LAST_D2_HWND.load(Ordering::Relaxed);
+        let hwnd = if raw != 0 && unsafe { win::IsWindow(raw as *mut c_void) != 0 } {
+            raw as *mut c_void
+        } else if let Some(top) = topmost_desktop2_hwnd() {
+            LAST_D2_HWND.store(top as usize, Ordering::Relaxed);
+            top
+        } else {
+            return false;
+        };
         let vk: usize = match key_name.to_lowercase().as_str() {
             "enter" | "return" => 0x0D,
             "backspace" => 0x08,
@@ -568,9 +756,6 @@ pub fn isolated_key_press(key_name: &str) -> bool {
             _ => return false,
         };
         unsafe {
-            if win::IsWindow(hwnd) == 0 {
-                return false;
-            }
             win::PostMessageW(hwnd, win::WM_KEYDOWN, vk, 1);
             win::PostMessageW(hwnd, win::WM_KEYUP, vk, 1);
         }

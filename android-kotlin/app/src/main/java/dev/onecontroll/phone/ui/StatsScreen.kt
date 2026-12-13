@@ -4,21 +4,23 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowDropDown
-import androidx.compose.material.icons.outlined.Fullscreen
-import androidx.compose.material.icons.outlined.FullscreenExit
-import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -41,19 +44,89 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import dev.onecontroll.phone.net.DiskStatItem
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.net.RemoteAiTracker
 import dev.onecontroll.phone.net.SystemStats
 import dev.onecontroll.phone.theme.OneColors
+import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
-private fun loadColorForPercent(pct: Float): Color = when {
-    pct >= 85f -> OneColors.Danger
-    pct >= 68f -> OneColors.Warning
-    else -> OneColors.Accent
+private data class AccentPreset(val id: String, val label: String, val color: Color)
+
+private val StatsAccents = listOf(
+    AccentPreset("teal", "Teal", Color(0xFF2DD4BF)),
+    AccentPreset("cyan", "Cyan", Color(0xFF38BDF8)),
+    AccentPreset("emerald", "Emerald", Color(0xFF34D399)),
+    AccentPreset("amber", "Amber", Color(0xFFF59E0B)),
+    AccentPreset("violet", "Violet", Color(0xFFA78BFA)),
+    AccentPreset("rose", "Rose", Color(0xFFFB7185)),
+)
+
+private data class AiCreditTracker(
+    val id: String,
+    val name: String,
+    val remaining: Float,
+    val total: Float,
+    val unit: String,
+)
+
+private data class CustomProgressGoal(
+    val id: String,
+    val title: String,
+    val current: Float,
+    val target: Float,
+    val unit: String,
+)
+
+private val DefaultWidgetOrder = listOf(
+    "clock",
+    "ai_credits",
+    "custom_progress",
+    "cpu",
+    "gpu",
+    "ram",
+    "vram",
+    "network",
+    "disks",
+    "temps",
+    "focus",
+)
+
+private fun widgetDisplayName(id: String): String = when (id) {
+    "clock" -> "Desk Clock & Uptime"
+    "ai_credits" -> "AI Credits & Tokens"
+    "custom_progress" -> "Progress Trackers"
+    "cpu" -> "CPU Load"
+    "gpu" -> "GPU Load"
+    "ram" -> "RAM Memory"
+    "vram" -> "GPU VRAM"
+    "network" -> "Network Speed"
+    "disks" -> "Storage Disks"
+    "temps" -> "Temperatures"
+    "focus" -> "Focus Timer"
+    else -> id
 }
 
-private fun tempColor(tempC: Float): Color = when {
+private fun loadColorForPercent(pct: Float, accent: Color): Color = when {
+    pct >= 85f -> OneColors.Danger
+    pct >= 68f -> OneColors.Warning
+    else -> accent
+}
+
+private fun remainingColorForPercent(remainingPct: Float, accent: Color): Color = when {
+    remainingPct <= 12f -> OneColors.Danger
+    remainingPct <= 28f -> OneColors.Warning
+    else -> accent
+}
+
+private fun tempColor(tempC: Float, accent: Color): Color = when {
     tempC >= 82f -> OneColors.Danger
     tempC >= 70f -> OneColors.Warning
-    else -> OneColors.Accent
+    else -> accent
 }
 
 private fun formatSpeed(kbps: Float): String = when {
@@ -62,6 +135,89 @@ private fun formatSpeed(kbps: Float): String = when {
     else -> String.format("%.1f KB/s", kbps)
 }
 
+private fun formatCompactNum(v: Float): String {
+    return when {
+        v >= 1_000_000f -> String.format("%.2fM", v / 1_000_000f)
+        v >= 10_000f -> String.format("%.1fk", v / 1_000f)
+        v % 1f == 0f -> v.toInt().toString()
+        else -> String.format("%.2f", v)
+    }
+}
+
+private fun loadAiTrackers(raw: String?): List<AiCreditTracker> {
+    if (raw.isNullOrBlank()) {
+        return listOf(
+            AiCreditTracker("ai-1", "AI Credits", 750f, 1000f, "credits"),
+            AiCreditTracker("ai-2", "Token Quota", 420f, 500f, "k tok"),
+        )
+    }
+    return runCatching {
+        val arr = JSONArray(raw)
+        List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            AiCreditTracker(
+                id = o.optString("id", "ai-$i"),
+                name = o.optString("name", "AI Credits"),
+                remaining = o.optDouble("remaining", 0.0).toFloat(),
+                total = o.optDouble("total", 100.0).toFloat().coerceAtLeast(1f),
+                unit = o.optString("unit", "credits"),
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun serializeAiTrackers(list: List<AiCreditTracker>): String {
+    val arr = JSONArray()
+    list.forEach { t ->
+        arr.put(
+            JSONObject()
+                .put("id", t.id)
+                .put("name", t.name)
+                .put("remaining", t.remaining.toDouble())
+                .put("total", t.total.toDouble())
+                .put("unit", t.unit)
+        )
+    }
+    return arr.toString()
+}
+
+private fun loadProgressGoals(raw: String?): List<CustomProgressGoal> {
+    if (raw.isNullOrBlank()) {
+        return listOf(
+            CustomProgressGoal("goal-1", "Daily Tasks", 4f, 10f, "done"),
+        )
+    }
+    return runCatching {
+        val arr = JSONArray(raw)
+        List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            CustomProgressGoal(
+                id = o.optString("id", "goal-$i"),
+                title = o.optString("title", "Progress"),
+                current = o.optDouble("current", 0.0).toFloat(),
+                target = o.optDouble("target", 100.0).toFloat().coerceAtLeast(1f),
+                unit = o.optString("unit", "%"),
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun serializeProgressGoals(list: List<CustomProgressGoal>): String {
+    val arr = JSONArray()
+    list.forEach { g ->
+        arr.put(
+            JSONObject()
+                .put("id", g.id)
+                .put("title", g.title)
+                .put("current", g.current.toDouble())
+                .put("target", g.target.toDouble())
+                .put("unit", g.unit)
+        )
+    }
+    return arr.toString()
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatsScreen(
     client: OneControllClient,
@@ -72,30 +228,140 @@ fun StatsScreen(
     val prefs = remember { context.getSharedPreferences("onecontroll_stats_prefs", Context.MODE_PRIVATE) }
     val connected by client.connected.collectAsState()
     val stats by client.systemStats.collectAsState()
+    val remoteAiTrackers by client.remoteAiTrackers.collectAsState()
 
-    var showCustomize by remember { mutableStateOf(false) }
-    var showCpu by remember { mutableStateOf(prefs.getBoolean("show_cpu", true)) }
-    var showRam by remember { mutableStateOf(prefs.getBoolean("show_ram", true)) }
-    var showGpu by remember { mutableStateOf(prefs.getBoolean("show_gpu", true)) }
-    var showVram by remember { mutableStateOf(prefs.getBoolean("show_vram", true)) }
-    var showTemp by remember { mutableStateOf(prefs.getBoolean("show_temp", true)) }
-    var showDisk by remember { mutableStateOf(prefs.getBoolean("show_disk", true)) }
-    var showNet by remember { mutableStateOf(prefs.getBoolean("show_net", true)) }
+    var showCustomizeSheet by remember { mutableStateOf(false) }
+
+    // Appearance & layout preferences
+    var accentId by remember { mutableStateOf(prefs.getString("accent_id", "teal") ?: "teal") }
+    var useRingStyle by remember { mutableStateOf(prefs.getBoolean("use_ring_style", false)) }
+    var compactMode by remember { mutableStateOf(prefs.getBoolean("compact_mode", false)) }
     var intervalMs by remember { mutableLongStateOf(prefs.getLong("interval_ms", 1000L)) }
     var selectedDiskMount by remember { mutableStateOf(prefs.getString("selected_disk", "") ?: "") }
     var diskMenuExpanded by remember { mutableStateOf(false) }
 
-    fun savePref(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
+    // Visibility map for all widgets
+    var visibleMap by remember {
+        mutableStateOf(
+            mapOf(
+                "clock" to prefs.getBoolean("show_clock", true),
+                "ai_credits" to prefs.getBoolean("show_ai_credits", true),
+                "custom_progress" to prefs.getBoolean("show_custom_progress", true),
+                "cpu" to prefs.getBoolean("show_cpu", true),
+                "ram" to prefs.getBoolean("show_ram", true),
+                "gpu" to prefs.getBoolean("show_gpu", true),
+                "vram" to prefs.getBoolean("show_vram", true),
+                "network" to prefs.getBoolean("show_net", true),
+                "disks" to prefs.getBoolean("show_disk", true),
+                "temps" to prefs.getBoolean("show_temp", true),
+                "focus" to prefs.getBoolean("show_focus", false),
+            )
+        )
+    }
+
+    // Customizable widget ordering
+    var widgetOrder by remember {
+        val saved = prefs.getString("widget_order", null)?.split(",")?.filter { it in DefaultWidgetOrder }
+        val merged = if (!saved.isNullOrEmpty()) {
+            saved + DefaultWidgetOrder.filterNot { it in saved }
+        } else {
+            DefaultWidgetOrder
+        }
+        mutableStateOf(merged)
+    }
+
+    // AI Credits & Custom Progress Trackers
+    var aiTrackers by remember { mutableStateOf(loadAiTrackers(prefs.getString("ai_trackers_json", null))) }
+    var progressGoals by remember { mutableStateOf(loadProgressGoals(prefs.getString("progress_goals_json", null))) }
+
+    // Edit/Add Dialog states
+    var editingAi by remember { mutableStateOf<AiCreditTracker?>(null) }
+    var showAddAiDialog by remember { mutableStateOf(false) }
+    var editingGoal by remember { mutableStateOf<CustomProgressGoal?>(null) }
+    var showAddGoalDialog by remember { mutableStateOf(false) }
+
+    // Focus Timer state
+    var focusDurationSec by remember { mutableIntStateOf(25 * 60) }
+    var focusRemainingSec by remember { mutableIntStateOf(25 * 60) }
+    var focusRunning by remember { mutableStateOf(false) }
+
+    // Live Desk Clock & Session Uptime
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var connectedSinceMs by remember { mutableLongStateOf(if (connected) System.currentTimeMillis() else 0L) }
+
+    LaunchedEffect(connected) {
+        connectedSinceMs = if (connected) System.currentTimeMillis() else 0L
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    LaunchedEffect(focusRunning) {
+        while (focusRunning && focusRemainingSec > 0) {
+            delay(1000L)
+            if (focusRunning && focusRemainingSec > 0) {
+                focusRemainingSec -= 1
+            }
+            if (focusRemainingSec == 0) {
+                focusRunning = false
+            }
+        }
+    }
+
+    val accentColor = remember(accentId) {
+        StatsAccents.find { it.id == accentId }?.color ?: OneColors.Accent
+    }
+
+    fun toggleWidget(id: String) {
+        val next = !(visibleMap[id] ?: true)
+        visibleMap = visibleMap.toMutableMap().apply { put(id, next) }
+        val key = when (id) {
+            "network" -> "show_net"
+            "disks" -> "show_disk"
+            "temps" -> "show_temp"
+            else -> "show_$id"
+        }
+        prefs.edit().putBoolean(key, next).apply()
+    }
+
+    fun moveWidget(id: String, delta: Int) {
+        val idx = widgetOrder.indexOf(id)
+        val target = idx + delta
+        if (idx < 0 || target !in widgetOrder.indices) return
+        val mutable = widgetOrder.toMutableList()
+        val item = mutable.removeAt(idx)
+        mutable.add(target, item)
+        widgetOrder = mutable
+        prefs.edit().putString("widget_order", mutable.joinToString(",")).apply()
+    }
+
+    fun saveAiList(updated: List<AiCreditTracker>) {
+        aiTrackers = updated
+        prefs.edit().putString("ai_trackers_json", serializeAiTrackers(updated)).apply()
+    }
+
+    fun saveGoalList(updated: List<CustomProgressGoal>) {
+        progressGoals = updated
+        prefs.edit().putString("progress_goals_json", serializeProgressGoals(updated)).apply()
+    }
 
     val activeDisk: DiskStatItem? = remember(stats.disks, selectedDiskMount) {
         stats.disks.find { it.mount == selectedDiskMount } ?: stats.disks.firstOrNull()
     }
 
-    // Keep live telemetry streaming while connected once user visits Stats
     LaunchedEffect(connected, intervalMs) {
         if (connected) {
             client.setStatsStream(true, intervalMs)
+            client.requestAiTrackers()
         }
+    }
+
+    BackHandler(enabled = fullscreen) {
+        onToggleFullscreen(false)
     }
 
     // Horizontal Landscape Dock Mode: lock landscape, keep screen awake, hide system bars
@@ -123,74 +389,305 @@ fun StatsScreen(
             stats = stats,
             activeDisk = activeDisk,
             connected = connected,
-            showCpu = showCpu,
-            showRam = showRam,
-            showGpu = showGpu,
-            showVram = showVram,
-            showTemp = showTemp,
-            showDisk = showDisk,
-            showNet = showNet,
+            accent = accentColor,
+            nowMs = nowMs,
+            visibleMap = visibleMap,
+            remoteAiTrackers = remoteAiTrackers,
+            aiTrackers = aiTrackers,
+            progressGoals = progressGoals,
             onExitFullscreen = { onToggleFullscreen(false) }
         )
         return
     }
 
+    val cardSpacing = if (compactMode) 8.dp else 12.dp
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(cardSpacing)
     ) {
-        // Header + Customize + Portrait Dock Fullscreen button
+        // Header + Customize Studio + Landscape Dock CTA (48dp touch targets)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f)) {
-                Text("PC System Stats", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text("Stats & Telemetry", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                 Text(
-                    if (connected) "Live telemetry (${intervalMs / 1000.0}s)" else "Connect to PC to view live stats",
+                    if (connected) "Live PC telemetry · ${intervalMs / 1000.0}s" else "Offline · Local widgets active",
                     fontSize = 12.sp,
                     color = OneColors.TextSecondary
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilledTonalIconButton(onClick = { showCustomize = !showCustomize }) {
-                    Icon(Icons.Outlined.Tune, contentDescription = "Customize")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalIconButton(
+                    onClick = { showCustomizeSheet = true },
+                    modifier = Modifier.size(48.dp),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = OneColors.SurfaceHigh,
+                        contentColor = accentColor
+                    )
+                ) {
+                    Icon(Icons.Outlined.Tune, contentDescription = "Customize Stats")
                 }
                 Button(
                     onClick = { onToggleFullscreen(true) },
                     shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                    modifier = Modifier.height(40.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                    modifier = Modifier.height(48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = OneColors.TextOnAccent)
                 ) {
                     Icon(Icons.Outlined.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Dock", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.width(5.dp))
+                    Text("Dock", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        // Customization panel
-        if (showCustomize) {
-            TonalCard {
-                Text("Visible metrics", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    FilterChip(selected = showCpu, onClick = { showCpu = !showCpu; savePref("show_cpu", showCpu) }, label = { Text("CPU") })
-                    FilterChip(selected = showRam, onClick = { showRam = !showRam; savePref("show_ram", showRam) }, label = { Text("RAM") })
-                    FilterChip(selected = showGpu, onClick = { showGpu = !showGpu; savePref("show_gpu", showGpu) }, label = { Text("GPU") })
-                    FilterChip(selected = showVram, onClick = { showVram = !showVram; savePref("show_vram", showVram) }, label = { Text("VRAM") })
+        // If Ring Style is chosen, render enabled core hardware gauges in a crisp 2-column ring grid
+        val ringHardwareIds = setOf("cpu", "gpu", "ram", "vram")
+        var ringsRendered = false
+
+        widgetOrder.forEach { id ->
+            if (visibleMap[id] != true) return@forEach
+
+            if (useRingStyle && id in ringHardwareIds) {
+                if (!ringsRendered) {
+                    ringsRendered = true
+                    val enabledRings = widgetOrder.filter { it in ringHardwareIds && visibleMap[it] == true }
+                    val ringMetrics = enabledRings.map { rid ->
+                        when (rid) {
+                            "cpu" -> PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load")
+                            "gpu" -> PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load")
+                            "ram" -> PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb))
+                            else -> PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M")
+                        }
+                    }
+                    ringMetrics.chunked(2).forEach { rowItems ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            rowItems.forEach { item ->
+                                PieChartTile(
+                                    metric = item,
+                                    accent = accentColor,
+                                    ringSize = if (compactMode) 82.dp else 94.dp,
+                                    strokeWidth = 10.dp,
+                                    valueFontSize = 19,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (rowItems.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    FilterChip(selected = showNet, onClick = { showNet = !showNet; savePref("show_net", showNet) }, label = { Text("Network") })
-                    FilterChip(selected = showTemp, onClick = { showTemp = !showTemp; savePref("show_temp", showTemp) }, label = { Text("Temp") })
-                    FilterChip(selected = showDisk, onClick = { showDisk = !showDisk; savePref("show_disk", showDisk) }, label = { Text("Disks") })
+                return@forEach
+            }
+
+            when (id) {
+                "clock" -> DeskClockCard(
+                    nowMs = nowMs,
+                    connected = connected,
+                    connectedSinceMs = connectedSinceMs,
+                    accent = accentColor,
+                    compact = compactMode
+                )
+                "ai_credits" -> AiCreditsCard(
+                    remoteTrackers = remoteAiTrackers,
+                    manualTrackers = aiTrackers,
+                    connected = connected,
+                    nowMs = nowMs,
+                    accent = accentColor,
+                    compact = compactMode,
+                    onRefresh = { client.refreshAiTrackers() },
+                    onAdd = { showAddAiDialog = true },
+                    onEditManual = { editingAi = it },
+                    onDeleteManual = { tracker ->
+                        saveAiList(aiTrackers.filterNot { it.id == tracker.id })
+                    },
+                    onDeleteRemote = { client.deleteAiTracker(it.id) },
+                    onAdjustManual = { tracker, delta ->
+                        saveAiList(
+                            aiTrackers.map {
+                                if (it.id == tracker.id) {
+                                    it.copy(remaining = (it.remaining + delta).coerceIn(0f, it.total))
+                                } else it
+                            }
+                        )
+                    }
+                )
+                "custom_progress" -> CustomProgressCard(
+                    goals = progressGoals,
+                    accent = accentColor,
+                    compact = compactMode,
+                    onAdd = { showAddGoalDialog = true },
+                    onEdit = { editingGoal = it },
+                    onIncrement = { goal, delta ->
+                        saveGoalList(
+                            progressGoals.map {
+                                if (it.id == goal.id) {
+                                    it.copy(current = (it.current + delta).coerceIn(0f, it.target))
+                                } else it
+                            }
+                        )
+                    }
+                )
+                "cpu" -> MetricBarCard(
+                    title = "CPU",
+                    subtitle = stats.cpuName,
+                    valueLabel = "${stats.cpuPercent.toInt()}%",
+                    detail = stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "",
+                    percent = stats.cpuPercent,
+                    accent = accentColor,
+                    compact = compactMode
+                )
+                "ram" -> MetricBarCard(
+                    title = "RAM Memory",
+                    subtitle = String.format("%.1f / %.1f GB", stats.ramUsedGb, stats.ramTotalGb),
+                    valueLabel = "${stats.ramPercent.toInt()}%",
+                    detail = "",
+                    percent = stats.ramPercent,
+                    accent = accentColor,
+                    compact = compactMode
+                )
+                "gpu" -> MetricBarCard(
+                    title = "GPU",
+                    subtitle = stats.gpuName,
+                    valueLabel = "${stats.gpuPercent.toInt()}%",
+                    detail = stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "",
+                    percent = stats.gpuPercent,
+                    accent = accentColor,
+                    compact = compactMode
+                )
+                "vram" -> MetricBarCard(
+                    title = "GPU VRAM",
+                    subtitle = "${stats.vramUsedMb} / ${stats.vramTotalMb} MB",
+                    valueLabel = "${stats.vramPercent.toInt()}%",
+                    detail = "",
+                    percent = stats.vramPercent,
+                    accent = accentColor,
+                    compact = compactMode
+                )
+                "network" -> NetworkSpeedCard(stats.netDownKbps, stats.netUpKbps, accentColor, compactMode)
+                "disks" -> StorageDisksCard(
+                    stats = stats,
+                    activeDisk = activeDisk,
+                    accent = accentColor,
+                    diskMenuExpanded = diskMenuExpanded,
+                    onExpandChange = { diskMenuExpanded = it },
+                    onSelectDisk = { mount ->
+                        selectedDiskMount = mount
+                        prefs.edit().putString("selected_disk", mount).apply()
+                    }
+                )
+                "temps" -> TemperaturesCard(stats.cpuTempC, stats.gpuTempC, accentColor)
+                "focus" -> FocusTimerCard(
+                    durationSec = focusDurationSec,
+                    remainingSec = focusRemainingSec,
+                    running = focusRunning,
+                    accent = accentColor,
+                    onToggleRun = { focusRunning = !focusRunning },
+                    onReset = {
+                        focusRunning = false
+                        focusRemainingSec = focusDurationSec
+                    },
+                    onSelectPreset = { minutes ->
+                        focusRunning = false
+                        focusDurationSec = minutes * 60
+                        focusRemainingSec = minutes * 60
+                    }
+                )
+            }
+        }
+    }
+
+    // Full Customization Bottom Sheet (Accent, Style, Density, Refresh Rate, Visibility & Order)
+    if (showCustomizeSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCustomizeSheet = false },
+            containerColor = OneColors.Surface,
+            contentColor = OneColors.TextPrimary,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 28.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text("Customize Stats", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+
+                // Accent Color Picker
+                Text("Accent Color", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                ) {
+                    StatsAccents.forEach { preset ->
+                        val selected = accentId == preset.id
+                        Surface(
+                            onClick = {
+                                accentId = preset.id
+                                prefs.edit().putString("accent_id", preset.id).apply()
+                            },
+                            shape = CircleShape,
+                            color = if (selected) preset.color.copy(alpha = 0.2f) else OneColors.Canvas,
+                            border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) preset.color else OneColors.BorderSubtle),
+                            modifier = Modifier.height(44.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Box(modifier = Modifier.size(12.dp).clip(CircleShape).background(preset.color))
+                                Text(preset.label, fontSize = 12.5.sp, color = OneColors.TextPrimary)
+                            }
+                        }
+                    }
                 }
-                Text("Refresh rate", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+
+                // Style & Density
+                Text("Layout & Style", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(
+                        selected = !useRingStyle,
+                        onClick = {
+                            useRingStyle = false
+                            prefs.edit().putBoolean("use_ring_style", false).apply()
+                        },
+                        label = { Text("Bars") }
+                    )
+                    FilterChip(
+                        selected = useRingStyle,
+                        onClick = {
+                            useRingStyle = true
+                            prefs.edit().putBoolean("use_ring_style", true).apply()
+                        },
+                        label = { Text("Rings") }
+                    )
+                    Spacer(Modifier.weight(1f))
+                    FilterChip(
+                        selected = compactMode,
+                        onClick = {
+                            compactMode = !compactMode
+                            prefs.edit().putBoolean("compact_mode", compactMode).apply()
+                        },
+                        label = { Text(if (compactMode) "Compact" else "Comfortable") }
+                    )
+                }
+
+                // Refresh Rate
+                Text("Telemetry Refresh", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(500L to "0.5s", 1000L to "1.0s", 2000L to "2.0s").forEach { (ms, label) ->
                         FilterChip(
                             selected = intervalMs == ms,
@@ -202,200 +699,1023 @@ fun StatsScreen(
                         )
                     }
                 }
+
+                HorizontalDivider(color = OneColors.BorderSubtle)
+
+                // Reorderable Widget Visibility List
+                Text("Widgets & Order", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextSecondary)
+                widgetOrder.forEachIndexed { idx, id ->
+                    val enabled = visibleMap[id] == true
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(OneColors.Canvas)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = { toggleWidget(id) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = OneColors.TextOnAccent,
+                                checkedTrackColor = accentColor
+                            )
+                        )
+                        Text(
+                            text = widgetDisplayName(id),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (enabled) OneColors.TextPrimary else OneColors.TextMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { moveWidget(id, -1) },
+                            enabled = idx > 0,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "Move Up", tint = if (idx > 0) OneColors.TextSecondary else OneColors.BorderSubtle)
+                        }
+                        IconButton(
+                            onClick = { moveWidget(id, 1) },
+                            enabled = idx < widgetOrder.lastIndex,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Move Down", tint = if (idx < widgetOrder.lastIndex) OneColors.TextSecondary else OneColors.BorderSubtle)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add / Edit AI Credit Tracker Dialog (supports Manual + PC Auto-Sync providers)
+    if (showAddAiDialog || editingAi != null) {
+        AiTrackerDialog(
+            initial = editingAi,
+            connected = connected,
+            accent = accentColor,
+            onDismiss = {
+                showAddAiDialog = false
+                editingAi = null
+            },
+            onSaveManual = { saved ->
+                val exists = aiTrackers.any { it.id == saved.id }
+                val updated = if (exists) aiTrackers.map { if (it.id == saved.id) saved else it } else aiTrackers + saved
+                saveAiList(updated)
+                showAddAiDialog = false
+                editingAi = null
+            },
+            onSaveRemote = { id, name, provider, apiKey, endpointUrl, remPath, totPath, budget, unit ->
+                client.upsertAiTracker(
+                    id = id,
+                    name = name,
+                    provider = provider,
+                    apiKey = apiKey,
+                    endpointUrl = endpointUrl,
+                    remainingPath = remPath,
+                    totalPath = totPath,
+                    totalBudget = budget,
+                    unit = unit,
+                )
+                showAddAiDialog = false
+                editingAi = null
+            },
+            onDelete = editingAi?.let { target ->
+                {
+                    saveAiList(aiTrackers.filterNot { it.id == target.id })
+                    editingAi = null
+                }
+            }
+        )
+    }
+
+    // Add / Edit Custom Progress Goal Dialog
+    if (showAddGoalDialog || editingGoal != null) {
+        ProgressGoalDialog(
+            initial = editingGoal,
+            accent = accentColor,
+            onDismiss = {
+                showAddGoalDialog = false
+                editingGoal = null
+            },
+            onSave = { saved ->
+                val exists = progressGoals.any { it.id == saved.id }
+                val updated = if (exists) progressGoals.map { if (it.id == saved.id) saved else it } else progressGoals + saved
+                saveGoalList(updated)
+                showAddGoalDialog = false
+                editingGoal = null
+            },
+            onDelete = editingGoal?.let { target ->
+                {
+                    saveGoalList(progressGoals.filterNot { it.id == target.id })
+                    editingGoal = null
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DeskClockCard(
+    nowMs: Long,
+    connected: Boolean,
+    connectedSinceMs: Long,
+    accent: Color,
+    compact: Boolean,
+) {
+    val timeStr = remember(nowMs / 1000L) {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(nowMs))
+    }
+    val dateStr = remember(nowMs / 60_000L) {
+        SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date(nowMs))
+    }
+    val uptimeStr = if (connected && connectedSinceMs > 0L) {
+        val sec = ((nowMs - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        if (h > 0) String.format("%dh %02dm", h, m) else String.format("%02d:%02d", m, s)
+    } else "Offline"
+
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = timeStr,
+                    fontSize = if (compact) 24.sp else 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = OneColors.TextPrimary
+                )
+                Text(dateStr, fontSize = 12.5.sp, color = OneColors.TextSecondary)
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text("Session", fontSize = 11.5.sp, color = OneColors.TextMuted)
+                Text(
+                    text = uptimeStr,
+                    fontSize = 15.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (connected) accent else OneColors.TextMuted
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiCreditsCard(
+    remoteTrackers: List<RemoteAiTracker>,
+    manualTrackers: List<AiCreditTracker>,
+    connected: Boolean,
+    nowMs: Long,
+    accent: Color,
+    compact: Boolean,
+    onRefresh: () -> Unit,
+    onAdd: () -> Unit,
+    onEditManual: (AiCreditTracker) -> Unit,
+    onDeleteManual: (AiCreditTracker) -> Unit,
+    onDeleteRemote: (RemoteAiTracker) -> Unit,
+    onAdjustManual: (AiCreditTracker, Float) -> Unit,
+) {
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("AI Credits & Tokens", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (connected) {
+                    IconButton(onClick = onRefresh, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Refresh AI trackers", tint = accent, modifier = Modifier.size(18.dp))
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onAdd,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add", fontSize = 12.sp)
+                }
             }
         }
 
-        // Live Metric Cards
-        if (showCpu) {
-            MetricBarCard(
-                title = "CPU",
-                subtitle = stats.cpuName,
-                valueLabel = "${stats.cpuPercent.toInt()}%",
-                detail = stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "",
-                percent = stats.cpuPercent
+        if (remoteTrackers.isEmpty() && manualTrackers.isEmpty()) {
+            Text(
+                "Tap Refresh to auto-detect local AI tools (Antigravity, Claude Code, Codex, Command Code, WorkBuddy, Grok, Cline, CodexBar) or tap Add to enter an API key (OpenRouter, Ollama, Z.ai, MiniMax, Mistral Vibe, DeepSeek, etc.).",
+                fontSize = 12.5.sp,
+                color = OneColors.TextMuted
             )
-        }
-        if (showRam) {
-            MetricBarCard(
-                title = "RAM Memory",
-                subtitle = String.format("%.1f / %.1f GB", stats.ramUsedGb, stats.ramTotalGb),
-                valueLabel = "${stats.ramPercent.toInt()}%",
-                detail = "",
-                percent = stats.ramPercent
-            )
-        }
-        if (showGpu) {
-            MetricBarCard(
-                title = "GPU",
-                subtitle = stats.gpuName,
-                valueLabel = "${stats.gpuPercent.toInt()}%",
-                detail = stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "",
-                percent = stats.gpuPercent
-            )
-        }
-        if (showVram) {
-            MetricBarCard(
-                title = "GPU VRAM",
-                subtitle = "${stats.vramUsedMb} / ${stats.vramTotalMb} MB",
-                valueLabel = "${stats.vramPercent.toInt()}%",
-                detail = "",
-                percent = stats.vramPercent
-            )
-        }
-        if (showNet) {
-            NetworkSpeedCard(stats.netDownKbps, stats.netUpKbps)
-        }
-        if (showDisk) {
-            TonalCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Storage Disks", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                    if (stats.disks.isNotEmpty()) {
-                        Box {
-                            OutlinedButton(
-                                onClick = { diskMenuExpanded = true },
-                                modifier = Modifier.height(38.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp)
-                            ) {
-                                Text(
-                                    activeDisk?.mount?.trimEnd('\\') ?: "Select Disk",
-                                    fontSize = 12.5.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                                Icon(Icons.Outlined.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
-                            }
-                            DropdownMenu(
-                                expanded = diskMenuExpanded,
-                                onDismissRequest = { diskMenuExpanded = false },
-                                modifier = Modifier.background(OneColors.SurfaceHigh)
-                            ) {
-                                stats.disks.forEach { disk ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                "${disk.name} — ${String.format("%.0f/%.0f GB", disk.usedGb, disk.totalGb)} (${disk.percent.toInt()}%)",
-                                                color = OneColors.TextPrimary,
-                                                fontSize = 13.sp
-                                            )
-                                        },
-                                        onClick = {
-                                            selectedDiskMount = disk.mount
-                                            prefs.edit().putString("selected_disk", disk.mount).apply()
-                                            diskMenuExpanded = false
-                                        }
+        } else {
+            var itemIndex = 0
+            // 1. Live PC Auto-Synced Trackers
+            remoteTrackers.forEach { rt ->
+                if (itemIndex++ > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                val pct = ((rt.remaining / rt.total) * 100f).coerceIn(0f, 100f)
+                val animPct by animateFloatAsState(pct / 100f, tween(250), label = rt.id)
+                val barColor = if (rt.error != null) OneColors.Danger else remainingColorForPercent(pct, accent)
+                val agoStr = if (rt.updatedAtMs > 0L) {
+                    val secs = ((nowMs - rt.updatedAtMs) / 1000L).coerceAtLeast(0L)
+                    if (secs < 60) "${secs}s ago" else "${secs / 60}m ago"
+                } else ""
+
+                Column(verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(rt.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val isAuto = rt.id.startsWith("auto:")
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (rt.error != null) OneColors.DangerBg else accent.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, if (rt.error != null) OneColors.DangerBorder else accent.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        text = if (rt.error != null) "Error" else if (isAuto) "Auto" else "Live",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (rt.error != null) OneColors.Danger else accent,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                     )
+                                }
+                            }
+                            Text(
+                                text = rt.error ?: "${formatCompactNum(rt.remaining)} / ${formatCompactNum(rt.total)} ${rt.unit} · ${rt.status}${if (agoStr.isNotEmpty()) " ($agoStr)" else ""}",
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (rt.error != null) OneColors.Danger else OneColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (rt.error != null) "—" else "${pct.toInt()}%",
+                                fontSize = 14.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = barColor
+                            )
+                            if (!rt.id.startsWith("auto:")) {
+                                IconButton(onClick = { onDeleteRemote(rt) }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Remove tracker", tint = OneColors.TextMuted, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
                     }
-                }
-
-                val dUsed = activeDisk?.usedGb ?: stats.diskUsedGb
-                val dTotal = activeDisk?.totalGb ?: stats.diskTotalGb
-                val dPct = activeDisk?.percent ?: stats.diskPercent
-                val dName = activeDisk?.name ?: "Primary Disk (C:)"
-                val animDisk by animateFloatAsState((dPct / 100f).coerceIn(0f, 1f), tween(250), label = "disk")
-                val dColor = loadColorForPercent(dPct)
-
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(dName, fontSize = 12.5.sp, color = OneColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    Text(
-                        "${String.format("%.0f / %.0f GB", dUsed, dTotal)} (${dPct.toInt()}%)",
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = dColor
+                    LinearProgressIndicator(
+                        progress = { if (rt.error != null) 0f else animPct },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        color = barColor,
+                        trackColor = OneColors.Canvas,
                     )
                 }
-                LinearProgressIndicator(
-                    progress = { animDisk },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                    color = dColor,
-                    trackColor = OneColors.Canvas,
+            }
+
+            // 2. Local Manual Trackers
+            manualTrackers.forEach { tracker ->
+                if (itemIndex++ > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                val pct = ((tracker.remaining / tracker.total) * 100f).coerceIn(0f, 100f)
+                val animPct by animateFloatAsState(pct / 100f, tween(250), label = tracker.id)
+                val barColor = remainingColorForPercent(pct, accent)
+                val step = (tracker.total * 0.05f).coerceAtLeast(1f).roundToInt().toFloat()
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
+                    modifier = Modifier.fillMaxWidth().clickable { onEditManual(tracker) }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(tracker.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${formatCompactNum(tracker.remaining)} / ${formatCompactNum(tracker.total)} ${tracker.unit} left",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = OneColors.TextSecondary
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            IconButton(onClick = { onAdjustManual(tracker, -step) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.Remove, contentDescription = "Decrease", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                            Text(
+                                "${pct.toInt()}%",
+                                fontSize = 14.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = barColor
+                            )
+                            IconButton(onClick = { onAdjustManual(tracker, step) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.Add, contentDescription = "Increase", tint = accent, modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = { onDeleteManual(tracker) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Remove tracker", tint = OneColors.TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { animPct },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        color = barColor,
+                        trackColor = OneColors.Canvas,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomProgressCard(
+    goals: List<CustomProgressGoal>,
+    accent: Color,
+    compact: Boolean,
+    onAdd: () -> Unit,
+    onEdit: (CustomProgressGoal) -> Unit,
+    onIncrement: (CustomProgressGoal, Float) -> Unit,
+) {
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Progress Trackers", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            FilledTonalButton(
+                onClick = onAdd,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(36.dp)
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add", fontSize = 12.sp)
+            }
+        }
+
+        if (goals.isEmpty()) {
+            Text("Track tasks, render milestones, or daily goals with custom progress bars.", fontSize = 12.5.sp, color = OneColors.TextMuted)
+        } else {
+            goals.forEachIndexed { idx, goal ->
+                if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                val pct = ((goal.current / goal.target) * 100f).coerceIn(0f, 100f)
+                val animPct by animateFloatAsState(pct / 100f, tween(250), label = goal.id)
+                val done = pct >= 100f
+                val barColor = if (done) OneColors.Success else accent
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
+                    modifier = Modifier.fillMaxWidth().clickable { onEdit(goal) }
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(goal.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${formatCompactNum(goal.current)} / ${formatCompactNum(goal.target)} ${goal.unit}",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = OneColors.TextSecondary
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IconButton(onClick = { onIncrement(goal, -1f) }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Outlined.Remove, contentDescription = "Minus 1", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                            Text(
+                                "${pct.toInt()}%",
+                                fontSize = 14.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = barColor
+                            )
+                            IconButton(onClick = { onIncrement(goal, 1f) }, modifier = Modifier.size(36.dp)) {
+                                Icon(Icons.Outlined.Add, contentDescription = "Plus 1", tint = barColor, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { animPct },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        color = barColor,
+                        trackColor = OneColors.Canvas,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FocusTimerCard(
+    durationSec: Int,
+    remainingSec: Int,
+    running: Boolean,
+    accent: Color,
+    onToggleRun: () -> Unit,
+    onReset: () -> Unit,
+    onSelectPreset: (Int) -> Unit,
+) {
+    val pct = if (durationSec > 0) (1f - remainingSec.toFloat() / durationSec.toFloat()).coerceIn(0f, 1f) else 0f
+    val animPct by animateFloatAsState(pct, tween(250), label = "focus")
+    val mins = remainingSec / 60
+    val secs = remainingSec % 60
+
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("Focus Timer", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text(
+                    String.format("%02d:%02d", mins, secs),
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (running) accent else OneColors.TextPrimary
                 )
             }
-        }
-        if (showTemp) {
-            TonalCard {
-                Text("Temperatures", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    TempBadge("CPU Temp", stats.cpuTempC, Modifier.weight(1f))
-                    TempBadge("GPU Temp", stats.gpuTempC, Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NetworkSpeedCard(downKbps: Float, upKbps: Float) {
-    TonalCard {
-        Text("Network Speed", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = OneColors.Canvas,
-                border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                modifier = Modifier.weight(1f)
-            ) {
-                Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Download ↓", fontSize = 12.sp, color = OneColors.TextMuted)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        formatSpeed(downKbps),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = OneColors.Accent
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onReset,
+                    shape = CircleShape,
+                    modifier = Modifier.height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp)
+                ) { Text("Reset", fontSize = 12.sp) }
+                Button(
+                    onClick = onToggleRun,
+                    shape = CircleShape,
+                    modifier = Modifier.height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (running) OneColors.DangerBg else accent,
+                        contentColor = if (running) OneColors.Danger else OneColors.TextOnAccent
                     )
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = OneColors.Canvas,
-                border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                modifier = Modifier.weight(1f)
-            ) {
-                Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Upload ↑", fontSize = 12.sp, color = OneColors.TextMuted)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        formatSpeed(upKbps),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = OneColors.TextPrimary
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetricBarCard(title: String, subtitle: String, valueLabel: String, detail: String, percent: Float) {
-    val animPct by animateFloatAsState(targetValue = (percent / 100f).coerceIn(0f, 1f), animationSpec = tween(250), label = title)
-    val barColor = loadColorForPercent(percent)
-
-    TonalCard {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                Text(subtitle, fontSize = 12.sp, color = OneColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (detail.isNotEmpty()) {
-                    Text(detail, fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextSecondary)
-                }
-                Text(valueLabel, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = barColor)
+                ) { Text(if (running) "Pause" else "Start", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) }
             }
         }
         LinearProgressIndicator(
             progress = { animPct },
             modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+            color = accent,
+            trackColor = OneColors.Canvas,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(5 to "5m", 25 to "25m", 50 to "50m").forEach { (m, label) ->
+                FilterChip(
+                    selected = durationSec == m * 60,
+                    onClick = { onSelectPreset(m) },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiTrackerDialog(
+    initial: AiCreditTracker?,
+    connected: Boolean,
+    accent: Color,
+    onDismiss: () -> Unit,
+    onSaveManual: (AiCreditTracker) -> Unit,
+    onSaveRemote: (
+        id: String,
+        name: String,
+        provider: String,
+        apiKey: String,
+        endpointUrl: String,
+        remainingPath: String,
+        totalPath: String,
+        budget: Float,
+        unit: String,
+    ) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var autoSyncMode by remember { mutableStateOf(initial == null && connected) }
+    var provider by remember { mutableStateOf("openrouter") }
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var apiKey by remember { mutableStateOf("") }
+    var endpointUrl by remember { mutableStateOf("") }
+    var remainingPath by remember { mutableStateOf("remaining") }
+    var totalPath by remember { mutableStateOf("total") }
+    var remaining by remember { mutableStateOf(initial?.remaining?.let { formatCompactNum(it) } ?: "100") }
+    var total by remember { mutableStateOf(initial?.total?.let { formatCompactNum(it) } ?: "100") }
+    var unit by remember { mutableStateOf(initial?.unit ?: "credits") }
+
+    val providers = remember {
+        listOf(
+            "ollama" to "Ollama Cloud",
+            "zai" to "Z.ai (GLM)",
+            "minimax" to "MiniMax",
+            "vibe" to "Mistral Vibe",
+            "openrouter" to "OpenRouter",
+            "deepseek" to "DeepSeek",
+            "elevenlabs" to "ElevenLabs",
+            "openai_admin" to "OpenAI Admin",
+            "anthropic_admin" to "Anthropic Admin",
+            "antigravity" to "Antigravity",
+            "claude" to "Claude Code",
+            "codex" to "Codex",
+            "codexbar" to "CodexBar",
+            "custom_json" to "Custom JSON",
+            "local_cmd" to "Local File/Cmd",
+            "webhook" to "Webhook Push",
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OneColors.Surface,
+        title = { Text(if (initial == null) "Add AI Tracker" else "Edit Manual Tracker", color = OneColors.TextPrimary) },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                if (initial == null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = autoSyncMode,
+                            onClick = { autoSyncMode = true },
+                            enabled = connected,
+                            label = { Text("Auto-Sync (PC)") }
+                        )
+                        FilterChip(
+                            selected = !autoSyncMode,
+                            onClick = { autoSyncMode = false },
+                            label = { Text("Manual") }
+                        )
+                    }
+                }
+
+                if (autoSyncMode) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        providers.forEach { (id, label) ->
+                            FilterChip(
+                                selected = provider == id,
+                                onClick = {
+                                    provider = id
+                                    if (name.isBlank()) name = label
+                                },
+                                label = { Text(label, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Display Name") },
+                        placeholder = { Text("e.g. OpenRouter, Claude Pro") },
+                        singleLine = true
+                    )
+
+                    if (provider in setOf("ollama", "zai", "minimax", "vibe", "openrouter", "deepseek", "elevenlabs", "openai_admin", "anthropic_admin", "custom_json")) {
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = { apiKey = it },
+                            label = {
+                                Text(
+                                    when (provider) {
+                                        "openai_admin" -> "OpenAI Admin Key"
+                                        "anthropic_admin" -> "Anthropic Admin Key"
+                                        "custom_json" -> "Bearer Token (optional)"
+                                        "ollama" -> "Ollama API Key (or OLLAMA_API_KEY env)"
+                                        "zai" -> "Z.ai API Key (or ZAI_API_KEY env)"
+                                        "minimax" -> "MiniMax Token Plan Key"
+                                        "vibe" -> "Mistral API Key (optional)"
+                                        else -> "API Key"
+                                    }
+                                )
+                            },
+                            singleLine = true
+                        )
+                    }
+
+                    if (provider == "custom_json") {
+                        OutlinedTextField(
+                            value = endpointUrl,
+                            onValueChange = { endpointUrl = it },
+                            label = { Text("JSON Endpoint URL") },
+                            placeholder = { Text("https://api.example.com/usage") },
+                            singleLine = true
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = remainingPath,
+                                onValueChange = { remainingPath = it },
+                                label = { Text("Left Path") },
+                                placeholder = { Text("data.remaining") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = totalPath,
+                                onValueChange = { totalPath = it },
+                                label = { Text("Total Path") },
+                                placeholder = { Text("data.total") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (provider == "local_cmd") {
+                        OutlinedTextField(
+                            value = endpointUrl,
+                            onValueChange = { endpointUrl = it },
+                            label = { Text("JSON File Path or Shell Command") },
+                            placeholder = { Text("C:\\path\\usage.json or python script.py") },
+                            singleLine = true
+                        )
+                    }
+
+                    if (provider == "webhook") {
+                        Text(
+                            "Push updates from any script or browser userscript on your PC via:\nPOST http://127.0.0.1:7878/api/ai-trackers\n{\"id\":\"...\",\"name\":\"Claude Pro\",\"remaining\":35,\"total\":45,\"unit\":\"msgs\"}",
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.TextSecondary
+                        )
+                    }
+
+                    if (provider in setOf("openai_admin", "anthropic_admin", "deepseek", "custom_json", "local_cmd", "webhook")) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = total,
+                                onValueChange = { total = it },
+                                label = { Text("Budget / Total") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = unit,
+                                onValueChange = { unit = it },
+                                label = { Text("Unit") },
+                                placeholder = { Text("$, msgs, tok") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Provider / Name") },
+                        placeholder = { Text("e.g. Claude, OpenAI, Cursor") },
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = remaining,
+                            onValueChange = { remaining = it },
+                            label = { Text("Left") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = total,
+                            onValueChange = { total = it },
+                            label = { Text("Total") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = unit,
+                        onValueChange = { unit = it },
+                        label = { Text("Unit") },
+                        placeholder = { Text("credits, k tok, $, req") },
+                        singleLine = true
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val tot = total.toFloatOrNull()?.coerceAtLeast(1f) ?: 100f
+                    if (autoSyncMode) {
+                        val slug = name.trim().lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { provider }
+                        onSaveRemote(
+                            "$slug-${System.currentTimeMillis() % 10000}",
+                            name.trim().ifEmpty { providers.find { it.first == provider }?.second ?: "AI Tracker" },
+                            provider,
+                            apiKey.trim(),
+                            endpointUrl.trim(),
+                            remainingPath.trim(),
+                            totalPath.trim(),
+                            tot,
+                            unit.trim().ifEmpty { "$" },
+                        )
+                    } else {
+                        val rem = remaining.toFloatOrNull()?.coerceIn(0f, tot) ?: 0f
+                        onSaveManual(
+                            AiCreditTracker(
+                                id = initial?.id ?: "ai-${System.currentTimeMillis()}",
+                                name = name.trim().ifEmpty { "AI Credits" },
+                                remaining = rem,
+                                total = tot,
+                                unit = unit.trim().ifEmpty { "credits" },
+                            )
+                        )
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = OneColors.TextOnAccent)
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) { Text("Delete", color = OneColors.Danger) }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = OneColors.TextSecondary) }
+            }
+        }
+    )
+}
+
+@Composable
+private fun ProgressGoalDialog(
+    initial: CustomProgressGoal?,
+    accent: Color,
+    onDismiss: () -> Unit,
+    onSave: (CustomProgressGoal) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var title by remember { mutableStateOf(initial?.title ?: "") }
+    var current by remember { mutableStateOf(initial?.current?.toInt()?.toString() ?: "0") }
+    var target by remember { mutableStateOf(initial?.target?.toInt()?.toString() ?: "10") }
+    var unit by remember { mutableStateOf(initial?.unit ?: "tasks") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OneColors.Surface,
+        title = { Text(if (initial == null) "Add Progress Bar" else "Edit Progress Bar", color = OneColors.TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Label") },
+                    placeholder = { Text("e.g. Render, Daily Tasks, Reading") },
+                    singleLine = true
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = current,
+                        onValueChange = { current = it },
+                        label = { Text("Current") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = it },
+                        label = { Text("Target") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                OutlinedTextField(
+                    value = unit,
+                    onValueChange = { unit = it },
+                    label = { Text("Unit") },
+                    placeholder = { Text("tasks, %, GB, pages") },
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val tgt = target.toFloatOrNull()?.coerceAtLeast(1f) ?: 10f
+                    val cur = current.toFloatOrNull()?.coerceIn(0f, tgt) ?: 0f
+                    onSave(
+                        CustomProgressGoal(
+                            id = initial?.id ?: "goal-${System.currentTimeMillis()}",
+                            title = title.trim().ifEmpty { "Progress" },
+                            current = cur,
+                            target = tgt,
+                            unit = unit.trim().ifEmpty { "" },
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = OneColors.TextOnAccent)
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) { Text("Delete", color = OneColors.Danger) }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = OneColors.TextSecondary) }
+            }
+        }
+    )
+}
+
+@Composable
+private fun StorageDisksCard(
+    stats: SystemStats,
+    activeDisk: DiskStatItem?,
+    accent: Color,
+    diskMenuExpanded: Boolean,
+    onExpandChange: (Boolean) -> Unit,
+    onSelectDisk: (String) -> Unit,
+) {
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Storage Disks", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            if (stats.disks.isNotEmpty()) {
+                Box {
+                    OutlinedButton(
+                        onClick = { onExpandChange(true) },
+                        modifier = Modifier.height(38.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Text(
+                            activeDisk?.mount?.trimEnd('\\') ?: "Select Disk",
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Icon(Icons.Outlined.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = diskMenuExpanded,
+                        onDismissRequest = { onExpandChange(false) },
+                        modifier = Modifier.background(OneColors.SurfaceHigh)
+                    ) {
+                        stats.disks.forEach { disk ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "${disk.name} — ${String.format("%.0f/%.0f GB", disk.usedGb, disk.totalGb)} (${disk.percent.toInt()}%)",
+                                        color = OneColors.TextPrimary,
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                onClick = {
+                                    onSelectDisk(disk.mount)
+                                    onExpandChange(false)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val dUsed = activeDisk?.usedGb ?: stats.diskUsedGb
+        val dTotal = activeDisk?.totalGb ?: stats.diskTotalGb
+        val dPct = activeDisk?.percent ?: stats.diskPercent
+        val dName = activeDisk?.name ?: "Primary Disk (C:)"
+        val animDisk by animateFloatAsState((dPct / 100f).coerceIn(0f, 1f), tween(250), label = "disk")
+        val dColor = loadColorForPercent(dPct, accent)
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(dName, fontSize = 12.5.sp, color = OneColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(
+                "${String.format("%.0f / %.0f GB", dUsed, dTotal)} (${dPct.toInt()}%)",
+                fontSize = 12.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = dColor
+            )
+        }
+        LinearProgressIndicator(
+            progress = { animDisk },
+            modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+            color = dColor,
+            trackColor = OneColors.Canvas,
+        )
+    }
+}
+
+@Composable
+private fun TemperaturesCard(cpuTemp: Float?, gpuTemp: Float?, accent: Color) {
+    TonalCard {
+        Text("Temperatures", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            TempBadge("CPU Temp", cpuTemp, accent, Modifier.weight(1f))
+            TempBadge("GPU Temp", gpuTemp, accent, Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun NetworkSpeedCard(downKbps: Float, upKbps: Float, accent: Color, compact: Boolean) {
+    TonalCard {
+        Text("Network Speed", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(OneColors.Canvas)
+                    .padding(if (compact) 10.dp else 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Download ↓", fontSize = 12.sp, color = OneColors.TextMuted)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    formatSpeed(downKbps),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = accent
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(OneColors.Canvas)
+                    .padding(if (compact) 10.dp else 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("Upload ↑", fontSize = 12.sp, color = OneColors.TextMuted)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    formatSpeed(upKbps),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = OneColors.TextPrimary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricBarCard(
+    title: String,
+    subtitle: String,
+    valueLabel: String,
+    detail: String,
+    percent: Float,
+    accent: Color,
+    compact: Boolean,
+) {
+    val animPct by animateFloatAsState(targetValue = (percent / 100f).coerceIn(0f, 1f), animationSpec = tween(250), label = title)
+    val barColor = loadColorForPercent(percent, accent)
+
+    TonalCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(title, fontSize = if (compact) 14.sp else 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                if (!compact) {
+                    Text(subtitle, fontSize = 12.sp, color = OneColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (detail.isNotEmpty()) {
+                    Text(detail, fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextSecondary)
+                }
+                Text(valueLabel, fontSize = if (compact) 16.sp else 18.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = barColor)
+            }
+        }
+        LinearProgressIndicator(
+            progress = { animPct },
+            modifier = Modifier.fillMaxWidth().height(if (compact) 6.dp else 8.dp).clip(CircleShape),
             color = barColor,
             trackColor = OneColors.Canvas,
         )
@@ -403,54 +1723,51 @@ private fun MetricBarCard(title: String, subtitle: String, valueLabel: String, d
 }
 
 @Composable
-private fun TempBadge(label: String, tempC: Float?, modifier: Modifier = Modifier) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = OneColors.Canvas,
-        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+private fun TempBadge(label: String, tempC: Float?, accent: Color, modifier: Modifier = Modifier) {
+    Column(
         modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(OneColors.Canvas)
+            .padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(label, fontSize = 12.sp, color = OneColors.TextMuted)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = tempC?.let { "${it.toInt()}°C" } ?: "—",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = tempC?.let { tempColor(it) } ?: OneColors.TextMuted
-            )
-        }
+        Text(label, fontSize = 12.sp, color = OneColors.TextMuted)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = tempC?.let { "${it.toInt()}°C" } ?: "—",
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = tempC?.let { tempColor(it, accent) } ?: OneColors.TextMuted
+        )
     }
 }
 
 private data class PieMetric(val label: String, val percent: Float, val sublabel: String)
 
-/**
- * Dedicated Horizontal (Landscape) Telemetry Dock:
- * - Top compact telemetry strip: Live status + CPU/GPU Temps + Live Download/Upload + Exit
- * - Main horizontal row: All enabled Donut/Pie Charts (CPU, GPU, RAM, VRAM, Disk) side-by-side!
- */
 @Composable
 private fun LandscapeDockView(
     stats: SystemStats,
     activeDisk: DiskStatItem?,
     connected: Boolean,
-    showCpu: Boolean,
-    showRam: Boolean,
-    showGpu: Boolean,
-    showVram: Boolean,
-    showTemp: Boolean,
-    showDisk: Boolean,
-    showNet: Boolean,
+    accent: Color,
+    nowMs: Long,
+    visibleMap: Map<String, Boolean>,
+    remoteAiTrackers: List<RemoteAiTracker>,
+    aiTrackers: List<AiCreditTracker>,
+    progressGoals: List<CustomProgressGoal>,
     onExitFullscreen: () -> Unit,
 ) {
+    val timeStr = remember(nowMs / 1000L) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
+    }
+
     val allPies = buildList {
-        if (showCpu) add(PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-        if (showGpu) add(PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-        if (showRam) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
-        if (showVram) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M"))
-        if (showDisk) {
+        if (visibleMap["cpu"] == true) add(PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
+        if (visibleMap["gpu"] == true) add(PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
+        if (visibleMap["ram"] == true) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
+        if (visibleMap["vram"] == true) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M"))
+        if (visibleMap["disks"] == true) {
             val mount = activeDisk?.mount?.trimEnd('\\') ?: "C:"
             val u = activeDisk?.usedGb ?: stats.diskUsedGb
             val t = activeDisk?.totalGb ?: stats.diskTotalGb
@@ -463,27 +1780,31 @@ private fun LandscapeDockView(
         modifier = Modifier
             .fillMaxSize()
             .background(OneColors.Canvas)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Sleek horizontal top bar: brand + live temps + live network speeds + Exit
+        // Top telemetry strip: status + clock + temps + network + exit
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
                     modifier = Modifier
                         .size(9.dp)
                         .clip(CircleShape)
                         .background(if (connected) OneColors.Success else OneColors.Warning)
                 )
-                Text("OneControll Dock", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
+                if (visibleMap["clock"] == true) {
+                    Text(timeStr, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = OneColors.TextPrimary)
+                } else {
+                    Text("OneControll Dock", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
+                }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (showTemp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (visibleMap["temps"] == true) {
                     Text(
                         text = "CPU ${stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "—"}  ·  GPU ${stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "—"}",
                         fontSize = 13.sp,
@@ -492,13 +1813,13 @@ private fun LandscapeDockView(
                         color = OneColors.TextSecondary
                     )
                 }
-                if (showNet) {
+                if (visibleMap["network"] == true) {
                     Text(
                         text = "↓ ${formatSpeed(stats.netDownKbps)}   ↑ ${formatSpeed(stats.netUpKbps)}",
                         fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = OneColors.Accent
+                        color = accent
                     )
                 }
             }
@@ -506,7 +1827,7 @@ private fun LandscapeDockView(
             FilledTonalButton(
                 onClick = onExitFullscreen,
                 shape = CircleShape,
-                modifier = Modifier.height(34.dp),
+                modifier = Modifier.height(36.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp)
             ) {
                 Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -515,24 +1836,75 @@ private fun LandscapeDockView(
             }
         }
 
-        // Main Horizontal Row of Donut/Pie Charts filling the widescreen dock!
+        // Main Horizontal Row of Donut/Ring Charts
         if (allPies.isNotEmpty()) {
-            val ringSize = if (allPies.size <= 3) 128.dp else if (allPies.size == 4) 108.dp else 94.dp
-            val strokeW = if (allPies.size <= 3) 14.dp else 11.dp
-            val fontSz = if (allPies.size <= 3) 24 else 19
+            val ringSize = if (allPies.size <= 3) 118.dp else if (allPies.size == 4) 100.dp else 86.dp
+            val strokeW = if (allPies.size <= 3) 12.dp else 10.dp
+            val fontSz = if (allPies.size <= 3) 22 else 18
             Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().weight(1f)
             ) {
                 allPies.forEach { item ->
                     PieChartTile(
                         metric = item,
+                        accent = accent,
                         ringSize = ringSize,
                         strokeWidth = strokeW,
                         valueFontSize = fontSz,
                         modifier = Modifier.weight(1f).fillMaxHeight()
                     )
+                }
+            }
+        }
+
+        // Bottom strip for AI Credits & Custom Progress Bars in Landscape Dock
+        val dockBars = buildList {
+            if (visibleMap["ai_credits"] == true) {
+                remoteAiTrackers.filter { it.error == null }.take(2).forEach { rt ->
+                    val pct = ((rt.remaining / rt.total) * 100f).coerceIn(0f, 100f)
+                    add(Triple("${rt.name} · Live", "${formatCompactNum(rt.remaining)} ${rt.unit}", pct to remainingColorForPercent(pct, accent)))
+                }
+                val slotsLeft = (2 - size).coerceAtLeast(0)
+                if (slotsLeft > 0) {
+                    aiTrackers.take(slotsLeft).forEach { t ->
+                        val pct = ((t.remaining / t.total) * 100f).coerceIn(0f, 100f)
+                        add(Triple(t.name, "${formatCompactNum(t.remaining)} ${t.unit}", pct to remainingColorForPercent(pct, accent)))
+                    }
+                }
+            }
+            if (visibleMap["custom_progress"] == true) {
+                progressGoals.take(2).forEach { g ->
+                    val pct = ((g.current / g.target) * 100f).coerceIn(0f, 100f)
+                    add(Triple(g.title, "${formatCompactNum(g.current)}/${formatCompactNum(g.target)}", pct to if (pct >= 100f) OneColors.Success else accent))
+                }
+            }
+        }
+        if (dockBars.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                dockBars.forEach { (label, valText, pctPair) ->
+                    val (pct, color) = pctPair
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(OneColors.Surface)
+                            .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(valText, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = color)
+                        }
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            color = color,
+                            trackColor = OneColors.Canvas,
+                        )
+                    }
                 }
             }
         }
@@ -542,6 +1914,7 @@ private fun LandscapeDockView(
 @Composable
 private fun PieChartTile(
     metric: PieMetric,
+    accent: Color,
     ringSize: Dp,
     strokeWidth: Dp,
     valueFontSize: Int,
@@ -552,7 +1925,7 @@ private fun PieChartTile(
         animationSpec = tween(260),
         label = metric.label
     )
-    val sliceColor = loadColorForPercent(metric.percent)
+    val sliceColor = loadColorForPercent(metric.percent, accent)
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -561,12 +1934,12 @@ private fun PieChartTile(
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.Center
         ) {
             Text(metric.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1)
-
+            Spacer(Modifier.height(8.dp))
             Box(modifier = Modifier.size(ringSize), contentAlignment = Alignment.Center) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val sw = strokeWidth.toPx()
@@ -600,7 +1973,7 @@ private fun PieChartTile(
                     color = OneColors.TextPrimary
                 )
             }
-
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = metric.sublabel,
                 fontSize = 11.5.sp,

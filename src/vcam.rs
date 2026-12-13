@@ -330,6 +330,9 @@ impl VirtualCamController {
     /// Scales/letterboxes incoming RGB8 phone camera frame into the BACK NV12 buffer,
     /// then atomically flips `front_idx` so Frame Server never reads a half-written frame (zero flicker!).
     pub fn write_rgb_frame(&self, src_w: u32, src_h: u32, rgb: &[u8]) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
         let mut guard = self.shm.lock().unwrap();
         let Some(shm) = guard.as_mut() else { return };
         if src_w == 0 || src_h == 0 || rgb.len() < (src_w * src_h * 3) as usize {
@@ -363,19 +366,25 @@ impl VirtualCamController {
             let sw = src_w as usize;
             let sh = src_h as usize;
 
+            // Precompute X source byte offsets once per frame (eliminates ~920k divisions/frame!)
+            let mut x_map = [0usize; CAM_WIDTH];
+            for dx in 0..draw_w {
+                x_map[dx] = ((dx * sw) / draw_w) * 3;
+            }
+            let src_stride = sw * 3;
+
             for dy in 0..draw_h {
                 let sy = (dy * sh) / draw_h;
                 let dst_y_row = (off_y + dy) * CAM_WIDTH + off_x;
-                let src_row = sy * sw * 3;
+                let srow = &rgb[sy * src_stride..(sy + 1) * src_stride];
                 let is_even_y = (dy & 1) == 0;
                 let dst_uv_row = ((off_y + dy) / 2) * CAM_WIDTH + off_x;
 
                 for dx in 0..draw_w {
-                    let sx = (dx * sw) / draw_w;
-                    let si = src_row + sx * 3;
-                    let r = rgb[si] as i32;
-                    let g = rgb[si + 1] as i32;
-                    let b = rgb[si + 2] as i32;
+                    let si = x_map[dx];
+                    let r = srow[si] as i32;
+                    let g = srow[si + 1] as i32;
+                    let b = srow[si + 2] as i32;
 
                     let y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
                     y_plane[dst_y_row + dx] = y;

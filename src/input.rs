@@ -187,3 +187,36 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.to_string()).map_err(|e| e.to_string())
 }
+
+pub fn read_clipboard_image_png() -> Result<(Vec<u8>, u32, u32), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    let img = cb.get_image().map_err(|e| e.to_string())?;
+    let w = img.width as u32;
+    let h = img.height as u32;
+    if w == 0 || h == 0 {
+        return Err("Empty clipboard image".into());
+    }
+    let rgba = image::RgbaImage::from_raw(w, h, img.bytes.into_owned())
+        .ok_or_else(|| "Invalid clipboard image buffer".to_string())?;
+    let mut out = Vec::new();
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encode failed: {}", e))?;
+    Ok((out, w, h))
+}
+
+pub fn write_clipboard_image_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| format!("Image decode failed: {}", e))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let data = arboard::ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    };
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set_image(data).map_err(|e| e.to_string())?;
+    Ok((w, h))
+}

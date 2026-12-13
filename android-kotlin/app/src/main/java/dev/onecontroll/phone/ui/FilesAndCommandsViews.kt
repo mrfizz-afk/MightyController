@@ -1,46 +1,148 @@
 package dev.onecontroll.phone.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.net.PcDrive
+import dev.onecontroll.phone.net.PcFsEntry
+import dev.onecontroll.phone.net.PcShortcut
 import dev.onecontroll.phone.net.RemoteCommand
 import dev.onecontroll.phone.net.formatBytes
 import dev.onecontroll.phone.theme.OneColors
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun FilesScreen(client: OneControllClient) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val connected by client.connected.collectAsState()
-    val remoteFiles by client.remoteFiles.collectAsState()
     val transfer by client.transfer.collectAsState()
 
-    // Native Android multi-file picker (photos, videos, PDFs, APKs, anything!)
+    var drives by remember { mutableStateOf<List<PcDrive>>(emptyList()) }
+    var shortcuts by remember { mutableStateOf<List<PcShortcut>>(emptyList()) }
+    var currentPath by remember { mutableStateOf<String?>(null) }
+    var parentPath by remember { mutableStateOf<String?>(null) }
+    var entries by remember { mutableStateOf<List<PcFsEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    // Filter & sort state
+    var searchQuery by remember { mutableStateOf("") }
+    var kindFilter by remember { mutableStateOf("all") }
+    var sortBy by remember { mutableStateOf("name") }
+    var sortDesc by remember { mutableStateOf(false) }
+
+    // Clipboard for Copy / Move (Cut) + Multi-select
+    var clipboardPaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var clipboardMode by remember { mutableStateOf<String?>(null) } // "copy" | "move"
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Dialogs & menus
+    var menuEntry by remember { mutableStateOf<PcFsEntry?>(null) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<PcFsEntry?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTargets by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+
+    fun showNotice(msg: String) {
+        statusBanner = msg
+    }
+
+    LaunchedEffect(statusBanner) {
+        if (statusBanner != null) {
+            kotlinx.coroutines.delay(2400)
+            statusBanner = null
+        }
+    }
+
+    fun loadDrives() {
+        if (!connected) return
+        scope.launch {
+            loading = true
+            val (d, s) = client.fetchPcDrives()
+            drives = d
+            shortcuts = s
+            loading = false
+        }
+    }
+
+    fun loadDir(path: String, q: String = searchQuery, k: String = kindFilter, s: String = sortBy, d: Boolean = sortDesc) {
+        if (!connected) return
+        scope.launch {
+            loading = true
+            val res = client.listPcDir(path, q, k, s, d)
+            if (res != null) {
+                currentPath = res.first
+                parentPath = res.second
+                entries = res.third
+                selectedPaths = emptySet()
+            } else {
+                showNotice("Could not open folder")
+            }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) {
+            if (currentPath == null) loadDrives() else loadDir(currentPath!!)
+        }
+    }
+
+    LaunchedEffect(searchQuery, kindFilter, sortBy, sortDesc) {
+        val path = currentPath
+        if (connected && path != null) {
+            loadDir(path, searchQuery, kindFilter, sortBy, sortDesc)
+        }
+    }
+
+    // Native Android multi-file picker -> uploads to currently open PC folder (or Shared folder if at Drives root)
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
             scope.launch {
+                val targetDir = currentPath
                 for (uri in uris) {
-                    client.uploadUri(uri)
+                    if (targetDir != null) {
+                        client.fsUploadUriToDir(uri, targetDir)
+                    } else {
+                        client.uploadUri(uri)
+                    }
                 }
+                if (targetDir != null) loadDir(targetDir)
             }
         }
     }
@@ -50,25 +152,58 @@ fun FilesScreen(client: OneControllClient) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Send any files from phone to PC
-        TonalCard {
-            Text("Send files to PC", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-            Text("Pick photos, videos, PDFs, or any files (up to 2 GB streaming over Wi-Fi).", fontSize = 12.5.sp, color = OneColors.TextSecondary)
-            Button(
-                onClick = { filePicker.launch(arrayOf("*/*")) },
-                enabled = connected && transfer == null,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = OneColors.Accent,
-                    contentColor = OneColors.TextOnAccent,
-                    disabledContainerColor = OneColors.SurfaceHigh,
-                    disabledContentColor = OneColors.TextMuted
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("PC File Explorer", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text(
+                    if (!connected) "Connect to PC to browse all drives"
+                    else currentPath ?: "${drives.size} drives · tap any drive or shortcut",
+                    fontSize = 12.sp,
+                    color = OneColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilledTonalIconButton(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    enabled = connected && transfer == null,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(Icons.Outlined.UploadFile, contentDescription = "Upload files", tint = OneColors.Accent, modifier = Modifier.size(20.dp))
+                }
+                FilledTonalIconButton(
+                    onClick = { if (currentPath == null) loadDrives() else loadDir(currentPath!!) },
+                    enabled = connected,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = OneColors.Accent, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+
+        // Status banner
+        if (statusBanner != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = OneColors.AccentContainer,
+                border = BorderStroke(1.dp, OneColors.AccentBorder),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Pick Files to Send", fontWeight = FontWeight.SemiBold)
+                Text(
+                    statusBanner!!,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = OneColors.Accent,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
             }
         }
 
@@ -88,58 +223,602 @@ fun FilesScreen(client: OneControllClient) {
             }
         }
 
-        // PC Shared Folder list
-        TonalCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        // Copy / Move (Paste Here) bar
+        if (clipboardPaths.isNotEmpty() && clipboardMode != null) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Surface,
+                border = BorderStroke(1.dp, OneColors.AccentBorder),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text("PC shared folder", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                OutlinedButton(
-                    onClick = { scope.launch { client.refreshFiles() } },
-                    enabled = connected,
-                    modifier = Modifier.height(40.dp)
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Refresh")
+                    Text(
+                        "${if (clipboardMode == "move") "Moving" else "Copying"} ${clipboardPaths.size} item(s)",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.Accent,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = {
+                                val dest = currentPath ?: return@Button
+                                scope.launch {
+                                    val err = if (clipboardMode == "move") {
+                                        client.fsMove(clipboardPaths, dest)
+                                    } else {
+                                        client.fsCopy(clipboardPaths, dest)
+                                    }
+                                    if (err == null) {
+                                        showNotice(if (clipboardMode == "move") "Moved here" else "Copied here")
+                                        clipboardPaths = emptyList()
+                                        clipboardMode = null
+                                        loadDir(dest)
+                                    } else {
+                                        showNotice("Paste failed: $err")
+                                    }
+                                }
+                            },
+                            enabled = currentPath != null && connected,
+                            modifier = Modifier.height(34.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                        ) { Text("Paste Here", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                        IconButton(
+                            onClick = { clipboardPaths = emptyList(); clipboardMode = null },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Cancel", tint = OneColors.TextMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multi-select batch action bar
+        if (selectedPaths.isNotEmpty() && currentPath != null) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Surface,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("${selectedPaths.size} selected", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            clipboardPaths = selectedPaths.toList()
+                            clipboardMode = "copy"
+                            selectedPaths = emptySet()
+                        }) { Text("Copy", fontSize = 12.sp, color = OneColors.Accent) }
+                        TextButton(onClick = {
+                            clipboardPaths = selectedPaths.toList()
+                            clipboardMode = "move"
+                            selectedPaths = emptySet()
+                        }) { Text("Move", fontSize = 12.sp, color = OneColors.Accent) }
+                        TextButton(onClick = {
+                            deleteTargets = selectedPaths.toList()
+                        }) { Text("Delete", fontSize = 12.sp, color = OneColors.Danger) }
+                        IconButton(onClick = { selectedPaths = emptySet() }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Clear selection", tint = OneColors.TextMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (currentPath == null) {
+            // ======================== DRIVES & SHORTCUTS VIEW ========================
+            if (shortcuts.isNotEmpty()) {
+                TonalCard {
+                    Text("Quick Access", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        shortcuts.forEach { sc ->
+                            AssistChip(
+                                onClick = {
+                                    searchQuery = ""
+                                    kindFilter = "all"
+                                    loadDir(sc.path, "", "all", sortBy, sortDesc)
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.Folder, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text(sc.name, fontSize = 12.sp) }
+                            )
+                        }
+                    }
                 }
             }
 
-            if (remoteFiles.isEmpty()) {
-                Text(
-                    if (connected) "Drop files into Downloads\\OneControll on your PC and tap Refresh." else "Connect to your PC to browse and download files.",
-                    fontSize = 12.5.sp,
-                    color = OneColors.TextMuted
-                )
-            } else {
-                remoteFiles.forEach { file ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = OneColors.Canvas,
-                        border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+            TonalCard {
+                Text("PC Drives (${drives.size})", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                if (loading && drives.isEmpty()) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = OneColors.Accent)
+                } else if (drives.isEmpty()) {
+                    Text(
+                        if (connected) "No drives reported yet. Tap Refresh." else "Connect to your PC to browse drives.",
+                        fontSize = 12.5.sp,
+                        color = OneColors.TextMuted
+                    )
+                } else {
+                    drives.forEachIndexed { idx, d ->
+                        if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                        val usedBytes = (d.totalBytes - d.freeBytes).coerceAtLeast(0L)
+                        val usedPct = if (d.totalBytes > 0) (usedBytes.toFloat() / d.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    searchQuery = ""
+                                    kindFilter = "all"
+                                    loadDir(d.mount, "", "all", sortBy, sortDesc)
+                                }
+                                .padding(vertical = 6.dp)
                         ) {
-                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(file.name, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(formatBytes(file.sizeBytes), fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
-                            }
-                            FilledTonalButton(
-                                onClick = { scope.launch { client.downloadFile(file.name) } },
-                                enabled = transfer == null,
-                                modifier = Modifier.height(40.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Save")
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Outlined.Storage, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(20.dp))
+                                    Text(
+                                        if (d.label.isNotBlank()) "${d.mount} (${d.label})" else d.mount,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = OneColors.TextPrimary
+                                    )
+                                }
+                                Text(d.fsType, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                            }
+                            LinearProgressIndicator(
+                                progress = { usedPct },
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                color = if (usedPct > 0.9f) OneColors.Danger else OneColors.Accent,
+                                trackColor = OneColors.Canvas
+                            )
+                            Text(
+                                "${formatBytes(d.freeBytes)} free of ${formatBytes(d.totalBytes)}",
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = OneColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // ======================== FOLDER BROWSER VIEW ========================
+            TonalCard {
+                // Navigation + New Folder + Upload Here
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (parentPath != null) {
+                                searchQuery = ""
+                                loadDir(parentPath!!, "", kindFilter, sortBy, sortDesc)
+                            } else {
+                                currentPath = null
+                                entries = emptyList()
+                                selectedPaths = emptySet()
+                                loadDrives()
+                            }
+                        },
+                        modifier = Modifier.height(36.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Up", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (parentPath != null) "Up" else "Drives", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            currentPath = null
+                            entries = emptyList()
+                            selectedPaths = emptySet()
+                            loadDrives()
+                        },
+                        modifier = Modifier.height(36.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.Outlined.Storage, contentDescription = "All Drives", modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Drives", fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    FilledTonalIconButton(
+                        onClick = {
+                            newFolderName = ""
+                            showNewFolderDialog = true
+                        },
+                        enabled = connected,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder", tint = OneColors.Accent, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                // Search filter
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Filter files in this folder...", fontSize = 12.5.sp) },
+                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Type filter chips
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    listOf(
+                        "all" to "All",
+                        "folder" to "Folders",
+                        "image" to "Images",
+                        "video" to "Videos",
+                        "doc" to "Docs",
+                        "code" to "Code",
+                        "archive" to "Archives",
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = kindFilter == id,
+                            onClick = { kindFilter = id },
+                            label = { Text(label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+
+                // Sort row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("${entries.size} items", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        listOf("name" to "Name", "date" to "Date", "size" to "Size").forEach { (id, label) ->
+                            FilterChip(
+                                selected = sortBy == id,
+                                onClick = {
+                                    if (sortBy == id) sortDesc = !sortDesc else {
+                                        sortBy = id
+                                        sortDesc = id != "name"
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        if (sortBy == id) "$label ${if (sortDesc) "↓" else "↑"}" else label,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (loading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = OneColors.Accent)
+                }
+
+                if (entries.isEmpty() && !loading) {
+                    Text(
+                        if (searchQuery.isNotBlank() || kindFilter != "all") "No matching files in this folder." else "This folder is empty.",
+                        fontSize = 12.5.sp,
+                        color = OneColors.TextMuted,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    entries.forEachIndexed { idx, entry ->
+                        if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                        val isSelected = entry.path in selectedPaths
+                        val icon = when (entry.kind) {
+                            "folder" -> Icons.Outlined.Folder
+                            "image" -> Icons.Outlined.Image
+                            "video" -> Icons.Outlined.Movie
+                            "audio" -> Icons.Outlined.AudioFile
+                            "doc" -> Icons.Outlined.Description
+                            "code" -> Icons.Outlined.Code
+                            "archive" -> Icons.Outlined.FolderZip
+                            else -> Icons.AutoMirrored.Outlined.InsertDriveFile
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (isSelected) OneColors.AccentContainer else androidx.compose.ui.graphics.Color.Transparent)
+                                .clickable {
+                                    if (selectedPaths.isNotEmpty()) {
+                                        selectedPaths = if (isSelected) selectedPaths - entry.path else selectedPaths + entry.path
+                                    } else if (entry.isDir) {
+                                        searchQuery = ""
+                                        loadDir(entry.path, "", kindFilter, sortBy, sortDesc)
+                                    } else {
+                                        menuEntry = entry
+                                    }
+                                }
+                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    selectedPaths = if (isSelected) selectedPaths - entry.path else selectedPaths + entry.path
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    if (isSelected) Icons.Outlined.CheckBox else icon,
+                                    contentDescription = null,
+                                    tint = if (isSelected || entry.isDir) OneColors.Accent else OneColors.TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    entry.name,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (entry.isDir) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = OneColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val sub = buildString {
+                                    if (!entry.isDir) append(formatBytes(entry.sizeBytes))
+                                    if (entry.modifiedMs > 0L) {
+                                        if (isNotEmpty()) append(" · ")
+                                        append(dateFmt.format(Date(entry.modifiedMs)))
+                                    }
+                                }
+                                if (sub.isNotEmpty()) {
+                                    Text(sub, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+                                }
+                            }
+                            if (!entry.isDir) {
+                                IconButton(
+                                    onClick = { scope.launch { client.fsDownloadFile(entry.path, entry.name) } },
+                                    enabled = transfer == null,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Download, contentDescription = "Download", tint = OneColors.Accent, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = { menuEntry = entry },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Outlined.MoreVert, contentDescription = "More actions", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    // ======================== FILE / FOLDER ACTION DIALOG ========================
+    menuEntry?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { menuEntry = null },
+            containerColor = OneColors.Surface,
+            title = {
+                Text(entry.name, color = OneColors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 16.sp)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        entry.path,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.TextMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!entry.isDir) {
+                        Text(formatBytes(entry.sizeBytes), fontSize = 12.sp, color = OneColors.TextSecondary)
+                    }
+                    HorizontalDivider(color = OneColors.BorderSubtle, modifier = Modifier.padding(vertical = 6.dp))
+
+                    @Composable
+                    fun ActionRow(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, danger: Boolean = false, onClick: () -> Unit) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onClick)
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(icon, contentDescription = null, tint = if (danger) OneColors.Danger else OneColors.Accent, modifier = Modifier.size(19.dp))
+                            Text(label, fontSize = 14.sp, color = if (danger) OneColors.Danger else OneColors.TextPrimary)
+                        }
+                    }
+
+                    if (!entry.isDir) {
+                        ActionRow("Download to Phone", Icons.Outlined.Download) {
+                            menuEntry = null
+                            scope.launch { client.fsDownloadFile(entry.path, entry.name) }
+                        }
+                    }
+                    ActionRow("Open on PC", Icons.AutoMirrored.Outlined.OpenInNew) {
+                        menuEntry = null
+                        scope.launch {
+                            val err = client.fsOpenOnPc(entry.path)
+                            showNotice(if (err == null) "Opened on PC" else "Open failed: $err")
+                        }
+                    }
+                    ActionRow("Rename", Icons.Outlined.Edit) {
+                        menuEntry = null
+                        renameTarget = entry
+                        renameText = entry.name
+                    }
+                    ActionRow("Copy", Icons.Outlined.ContentCopy) {
+                        menuEntry = null
+                        clipboardPaths = listOf(entry.path)
+                        clipboardMode = "copy"
+                        showNotice("Navigate to target folder & tap Paste Here")
+                    }
+                    ActionRow("Move (Cut)", Icons.Outlined.DriveFileMove) {
+                        menuEntry = null
+                        clipboardPaths = listOf(entry.path)
+                        clipboardMode = "move"
+                        showNotice("Navigate to target folder & tap Paste Here")
+                    }
+                    ActionRow("Copy PC Path", Icons.Outlined.Link) {
+                        menuEntry = null
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("PC Path", entry.path))
+                        showNotice("Copied path to phone clipboard")
+                    }
+                    ActionRow("Delete", Icons.Outlined.Delete, danger = true) {
+                        menuEntry = null
+                        deleteTargets = listOf(entry.path)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { menuEntry = null }) { Text("Close") }
+            }
+        )
+    }
+
+    // New Folder Dialog
+    if (showNewFolderDialog && currentPath != null) {
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false },
+            containerColor = OneColors.Surface,
+            title = { Text("New Folder", color = OneColors.TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    label = { Text("Folder name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val dir = currentPath ?: return@Button
+                        val name = newFolderName.trim()
+                        showNewFolderDialog = false
+                        if (name.isNotEmpty()) {
+                            scope.launch {
+                                val err = client.fsMkdir(dir, name)
+                                if (err == null) {
+                                    showNotice("Created '$name'")
+                                    loadDir(dir)
+                                } else showNotice("Error: $err")
+                            }
+                        }
+                    },
+                    enabled = newFolderName.isNotBlank()
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Rename Dialog
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = OneColors.Surface,
+            title = { Text("Rename", color = OneColors.TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("New name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val newName = renameText.trim()
+                        renameTarget = null
+                        if (newName.isNotEmpty() && newName != target.name) {
+                            scope.launch {
+                                val err = client.fsRename(target.path, newName)
+                                if (err == null) {
+                                    showNotice("Renamed to '$newName'")
+                                    currentPath?.let { loadDir(it) }
+                                } else showNotice("Rename failed: $err")
+                            }
+                        }
+                    },
+                    enabled = renameText.isNotBlank()
+                ) { Text("Rename") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // Delete Confirmation Dialog
+    if (deleteTargets.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { deleteTargets = emptyList() },
+            containerColor = OneColors.Surface,
+            title = { Text("Delete ${deleteTargets.size} item(s)?", color = OneColors.Danger) },
+            text = {
+                Text(
+                    "This permanently deletes the selected file(s) or folder(s) on your PC:\n${deleteTargets.take(3).joinToString("\n")}",
+                    fontSize = 12.5.sp,
+                    color = OneColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targets = deleteTargets
+                        deleteTargets = emptyList()
+                        scope.launch {
+                            val err = client.fsDelete(targets)
+                            if (err == null) {
+                                showNotice("Deleted ${targets.size} item(s)")
+                                selectedPaths = emptySet()
+                                currentPath?.let { loadDir(it) }
+                            } else showNotice("Delete failed: $err")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Danger, contentColor = OneColors.TextPrimary)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTargets = emptyList() }) { Text("Cancel") }
+            }
+        )
     }
 }
 

@@ -1,3 +1,5 @@
+use crate::audio_vol::AppAudioSession;
+use crate::config::AiTrackerConfig;
 use crate::desktop2::WindowInfo;
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +61,36 @@ pub enum ClientMessage {
     SetPhoneMic { enabled: bool },
     SetPhoneCamera { enabled: bool },
     SetStatsStream { enabled: bool, interval_ms: Option<u64> },
+    RequestAiTrackers,
+    RefreshAiTrackers,
+    UpsertAiTracker { config: AiTrackerConfig },
+    DeleteAiTracker { id: String },
+    RequestAudioSessions,
+    SetAppVolume { pid: u32, level: u8 },
+    SetAppMute { pid: u32, muted: bool },
+    RequestProcesses,
+    KillProcess { pid: u32 },
+    RequestAiCoding,
+    RespondAiApproval { id: String, decision: String, reply_text: Option<String> },
+    RunAiPrompt {
+        tool: String,
+        prompt: String,
+        cwd: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        attachments: Vec<String>,
+    },
+    DeleteAiPrompt { id: String },
+    ClearAiPrompts,
+    InstallAiHooks,
+    TestAiApproval,
+    RequestClipboardHistory,
+    CopyClipboardToPc { mode: String, id: Option<String> },
+    PushNotification { app: String, title: String, body: String },
+    RequestNotifications,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +117,119 @@ pub enum ServerMessage {
     },
     Windows { windows: Vec<WindowInfo> },
     SystemStats(SystemStatsPayload),
+    AiTrackers { trackers: Vec<AiTrackerSnapshot> },
+    AudioSessions { sessions: Vec<AppAudioSession> },
+    Processes { processes: Vec<ProcessInfo> },
+    AiCoding {
+        sessions: Vec<AiCodingSession>,
+        approvals: Vec<AiApprovalRequest>,
+        #[serde(default)]
+        prompts: Vec<AiPromptResult>,
+        #[serde(default)]
+        hooks_status: String,
+        #[serde(default)]
+        available_models: Vec<AiModelOption>,
+    },
+    ClipboardHistory { items: Vec<ClipboardEntry> },
+    Notifications { items: Vec<NotificationItem> },
+    UsbStatus { connected: bool, serial: Option<String> },
     Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_mb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiCodingSession {
+    pub id: String,
+    pub tool: String,
+    pub title: String,
+    pub model: String,
+    pub status: String,
+    pub detail: String,
+    pub updated_ago: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiApprovalRequest {
+    pub id: String,
+    pub tool: String,
+    pub title: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelOption {
+    pub id: String,
+    pub label: String,
+    pub tool: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiPromptResult {
+    pub id: String,
+    pub tool: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+    pub prompt: String,
+    pub status: String,
+    pub summary: String,
+    pub raw_output: String,
+    pub duration_ms: u64,
+    pub created_at: String,
+    #[serde(default)]
+    pub stored_at: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+fn default_clip_kind() -> String {
+    "text".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_clip_kind")]
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub image_id: Option<String>,
+    pub source: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationItem {
+    pub id: String,
+    pub source: String,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTrackerSnapshot {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub remaining: f32,
+    pub total: f32,
+    pub unit: String,
+    pub live: bool,
+    pub updated_at_ms: u64,
+    pub status: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,6 +261,8 @@ pub struct SystemStatsPayload {
     pub disks: Vec<DiskStat>,
     pub net_down_kbps: f32,
     pub net_up_kbps: f32,
+    pub ping_ms: Option<f32>,
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

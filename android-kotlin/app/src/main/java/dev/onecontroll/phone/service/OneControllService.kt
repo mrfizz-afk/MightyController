@@ -9,19 +9,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.camera2.CaptureRequest
 import android.os.Build
+import android.util.Range
 import android.util.Size
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import dev.onecontroll.phone.MainActivity
 import dev.onecontroll.phone.media.CameraFrameEncoder
 import dev.onecontroll.phone.media.PhoneMicStreamer
+import dev.onecontroll.phone.net.AiApprovalRequest
+import dev.onecontroll.phone.net.AiPromptResult
 import dev.onecontroll.phone.net.OneControllClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,10 +62,10 @@ object OneControllSession {
     private val _linearZoom = MutableStateFlow(0f)
     val linearZoom = _linearZoom.asStateFlow()
 
-    private val _camResHeight = MutableStateFlow(480)
+    private val _camResHeight = MutableStateFlow(1080)
     val camResHeight = _camResHeight.asStateFlow()
 
-    private val _camFps = MutableStateFlow(20)
+    private val _camFps = MutableStateFlow(30)
     val camFps = _camFps.asStateFlow()
 
     @Volatile
@@ -66,8 +74,13 @@ object OneControllSession {
     internal var pendingPreviewProvider: Preview.SurfaceProvider? = null
 
     fun client(context: Context): OneControllClient {
+        val appCtx = context.applicationContext
         return _client ?: synchronized(this) {
-            _client ?: OneControllClient(context.applicationContext).also { _client = it }
+            _client ?: OneControllClient(appCtx).also { c ->
+                c.onNewAiApproval = { apr -> OneControllService.postAiApprovalNotification(appCtx, apr) }
+                c.onAiPromptFinished = { pr -> OneControllService.postAiPromptResultNotification(appCtx, pr) }
+                _client = c
+            }
         }
     }
 
@@ -96,6 +109,7 @@ object OneControllSession {
     fun stopCamera(context: Context) {
         _cameraActive.value = false
         _torchEnabled.value = false
+        CameraFrameEncoder.resetFps()
         client(context).setPhoneCamera(false)
         activeService?.unbindCamera()
         activeService?.updateNotification()
@@ -114,6 +128,8 @@ object OneControllSession {
 
     fun setCamFps(fps: Int) {
         _camFps.value = fps
+        // Rebind Camera2 sensor target FPS range (e.g. 30 vs 60 FPS)
+        if (_cameraActive.value) activeService?.rebindCamera()
     }
 
     fun setZoom(zoom: Float) {
@@ -155,7 +171,127 @@ object OneControllSession {
 class OneControllService : LifecycleService() {
     companion object {
         private const val CHANNEL_ID = "onecontroll_active"
+        private const val AI_CHANNEL_ID = "onecontroll_ai_approvals"
         private const val NOTIF_ID = 1001
+        const val ACTION_AI_APPROVAL_DECISION = "dev.onecontroll.phone.AI_APPROVAL_DECISION"
+        private const val EXTRA_APPROVAL_ID = "approval_id"
+        private const val EXTRA_DECISION = "decision"
+        private const val EXTRA_NOTIF_ID = "notif_id"
+        private const val KEY_CUSTOM_REPLY = "ai_custom_reply"
+
+        private fun ensureAiChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                val ch = NotificationChannel(
+                    AI_CHANNEL_ID,
+                    "AI Approvals & Results",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Alerts when an AI coding tool needs input or finishes a command"
+                    enableVibration(true)
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+
+        private fun hasNotifPermission(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
+
+        fun postAiApprovalNotification(context: Context, apr: AiApprovalRequest) {
+            if (!hasNotifPermission(context)) return
+            ensureAiChannel(context)
+            val notifId = (apr.id.hashCode() and 0x7FFFFFFF).coerceAtLeast(2000)
+
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                context,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            fun decisionPi(decision: String, codeOffset: Int, mutable: Boolean = false): PendingIntent {
+                val i = Intent(context, OneControllService::class.java).apply {
+                    action = ACTION_AI_APPROVAL_DECISION
+                    putExtra(EXTRA_APPROVAL_ID, apr.id)
+                    putExtra(EXTRA_DECISION, decision)
+                    putExtra(EXTRA_NOTIF_ID, notifId)
+                }
+                val mutFlag = if (mutable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_IMMUTABLE
+                }
+                return PendingIntent.getService(
+                    context,
+                    notifId + codeOffset,
+                    i,
+                    PendingIntent.FLAG_UPDATE_CURRENT or mutFlag
+                )
+            }
+
+            val remoteInput = RemoteInput.Builder(KEY_CUSTOM_REPLY)
+                .setLabel("Custom instruction...")
+                .build()
+            val customAction = NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_send,
+                "Custom",
+                decisionPi("custom", 3, mutable = true)
+            ).addRemoteInput(remoteInput).build()
+
+            val body = apr.detail.ifBlank { "Tap Accept, Reject, or send a custom instruction." }
+            val notif = NotificationCompat.Builder(context, AI_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("${apr.tool}: ${apr.title}")
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .addAction(android.R.drawable.ic_input_add, "Accept", decisionPi("allow", 1))
+                .addAction(android.R.drawable.ic_delete, "Reject", decisionPi("deny", 2))
+                .addAction(customAction)
+                .build()
+
+            context.getSystemService(NotificationManager::class.java).notify(notifId, notif)
+        }
+
+        fun postAiPromptResultNotification(context: Context, pr: AiPromptResult) {
+            if (!hasNotifPermission(context)) return
+            ensureAiChannel(context)
+            val notifId = (pr.id.hashCode() and 0x7FFFFFFF).coerceAtLeast(3000)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPi = PendingIntent.getActivity(
+                context,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val title = if (pr.status == "error") "${pr.tool} error" else "${pr.tool} finished"
+            val notif = NotificationCompat.Builder(context, AI_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                .setContentTitle(title)
+                .setContentText(pr.summary)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(pr.summary))
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setAutoCancel(true)
+                .setContentIntent(openPi)
+                .build()
+            context.getSystemService(NotificationManager::class.java).notify(notifId, notif)
+        }
     }
 
     private val cameraExecutor = Executors.newSingleThreadExecutor()
@@ -174,6 +310,23 @@ class OneControllService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_AI_APPROVAL_DECISION) {
+            val aprId = intent.getStringExtra(EXTRA_APPROVAL_ID)
+            val decision = intent.getStringExtra(EXTRA_DECISION) ?: "allow"
+            val notifId = intent.getIntExtra(EXTRA_NOTIF_ID, -1)
+            val customReply = RemoteInput.getResultsFromIntent(intent)
+                ?.getCharSequence(KEY_CUSTOM_REPLY)
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (!aprId.isNullOrBlank()) {
+                OneControllSession.client(this).respondAiApproval(aprId, decision, customReply)
+            }
+            if (notifId > 0) {
+                getSystemService(NotificationManager::class.java).cancel(notifId)
+            }
+            return START_STICKY
+        }
         promoteForeground()
         if (OneControllSession.cameraActive.value && boundCamera == null) {
             rebindCamera()
@@ -254,6 +407,7 @@ class OneControllService : LifecycleService() {
         }
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
     fun rebindCamera() {
         val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!hasCam || !OneControllSession.cameraActive.value) return
@@ -265,6 +419,7 @@ class OneControllService : LifecycleService() {
             cameraProvider = provider
 
             val resH = OneControllSession.camResHeight.value
+            val targetFps = OneControllSession.camFps.value.coerceIn(15, 60)
             val targetSize = when (resH) {
                 480 -> Size(640, 480)
                 1080 -> Size(1920, 1080)
@@ -273,14 +428,25 @@ class OneControllService : LifecycleService() {
 
             val client = OneControllSession.client(this)
             @Suppress("DEPRECATION")
-            val analysis = ImageAnalysis.Builder()
+            val analysisBuilder = ImageAnalysis.Builder()
                 .setTargetResolution(targetSize)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+
+            // Request hardware 30/60 FPS sensor output via Camera2Interop
+            val fpsRange = if (targetFps >= 60) Range(60, 60) else Range(targetFps, targetFps)
+            Camera2Interop.Extender(analysisBuilder)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+
+            val analysis = analysisBuilder
                 .build()
                 .also { ia ->
                     ia.setAnalyzer(cameraExecutor) { image ->
                         val fps = OneControllSession.camFps.value
-                        val quality = if (OneControllSession.camResHeight.value >= 1080) 48 else 55
+                        val quality = when {
+                            OneControllSession.camResHeight.value >= 1080 && fps >= 60 -> 46
+                            OneControllSession.camResHeight.value >= 1080 -> 54
+                            else -> 60
+                        }
                         CameraFrameEncoder.encodeAndSend(image, client, targetFps = fps, jpegQuality = quality)
                     }
                 }
@@ -292,7 +458,10 @@ class OneControllService : LifecycleService() {
             runCatching {
                 provider.unbindAll()
                 val cam = if (previewProvider != null) {
-                    val preview = Preview.Builder().build().also {
+                    val previewBuilder = Preview.Builder()
+                    Camera2Interop.Extender(previewBuilder)
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                    val preview = previewBuilder.build().also {
                         it.surfaceProvider = previewProvider
                     }
                     provider.bindToLifecycle(this, selector, preview, analysis)

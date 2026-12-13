@@ -5,6 +5,7 @@
 
 # Android / Gradle
 android-kotlin/.gradle/
+android-kotlin/.kotlin/
 android-kotlin/**/build/
 android-kotlin/local.properties
 *.apk

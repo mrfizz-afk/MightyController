@@ -1,10 +1,11 @@
-use crate::protocol::{DiskStat, SystemStatsPayload};
+use crate::protocol::{DiskStat, ProcessInfo, SystemStatsPayload};
+use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sysinfo::{Components, Disks, Networks, System};
+use sysinfo::{Components, Disks, Networks, Pid, ProcessesToUpdate, System};
 use tokio::sync::watch;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,6 +43,7 @@ impl StatsMonitor {
             let mut tick: u32 = 0;
             let mut last_net_sample = Instant::now();
             let mut cached_wmi_cpu_temp: Option<f32> = None;
+            let mut cached_ping_ms: Option<f32> = None;
 
             loop {
                 if !active.load(Ordering::Relaxed) || tx.receiver_count() <= 1 {
@@ -101,6 +103,10 @@ impl StatsMonitor {
                         cached_wmi_cpu_temp = query_windows_cpu_temp();
                     }
                     cpu_temp_c = cached_wmi_cpu_temp;
+                }
+
+                if tick % 5 == 0 {
+                    cached_ping_ms = measure_ping_ms();
                 }
 
                 tick = tick.wrapping_add(1);
@@ -174,6 +180,8 @@ impl StatsMonitor {
                     disks: all_disks,
                     net_down_kbps,
                     net_up_kbps,
+                    ping_ms: cached_ping_ms,
+                    uptime_secs: System::uptime(),
                 };
 
                 let _ = tx.send(payload);
@@ -247,4 +255,66 @@ fn query_nvidia_gpu() -> (String, f32, u32, u32, f32, Option<f32>) {
         }
     }
     ("GPU".into(), 0.0, 0, 0, 0.0, None)
+}
+
+fn measure_ping_ms() -> Option<f32> {
+    let addr: SocketAddr = "1.1.1.1:443".parse().ok()?;
+    let start = Instant::now();
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(600)).is_ok() {
+        Some(start.elapsed().as_secs_f32() * 1000.0)
+    } else {
+        None
+    }
+}
+
+pub fn list_top_processes() -> Vec<ProcessInfo> {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    std::thread::sleep(Duration::from_millis(120));
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+
+    let mut list: Vec<ProcessInfo> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_)| {
+            let mem_mb = (proc_.memory() / (1024 * 1024)) as u32;
+            let cpu = proc_.cpu_usage();
+            if mem_mb < 15 && cpu < 0.5 {
+                return None;
+            }
+            Some(ProcessInfo {
+                pid: pid.as_u32(),
+                name: proc_.name().to_string_lossy().to_string(),
+                cpu_percent: (cpu * 10.0).round() / 10.0,
+                memory_mb: mem_mb,
+            })
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        b.memory_mb
+            .cmp(&a.memory_mb)
+            .then_with(|| b.cpu_percent.total_cmp(&a.cpu_percent))
+    });
+    list.truncate(25);
+    list
+}
+
+pub fn kill_process(pid_val: u32) -> Result<String, String> {
+    if pid_val <= 4 {
+        return Err("Cannot terminate system process".into());
+    }
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let pid = Pid::from_u32(pid_val);
+    if let Some(proc_) = sys.process(pid) {
+        let name = proc_.name().to_string_lossy().to_string();
+        if proc_.kill() {
+            Ok(format!("Terminated {} (PID {})", name, pid_val))
+        } else {
+            Err(format!("Failed to terminate {} (access denied)", name))
+        }
+    } else {
+        Err(format!("Process {} not found", pid_val))
+    }
 }

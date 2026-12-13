@@ -50,6 +50,8 @@ mod win {
     pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     pub const WAIT_OBJECT_0: u32 = 0;
+    pub const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    pub const SDC_APPLY: u32 = 0x0000_0080;
 
     #[repr(C)]
     pub struct SpDeviceInterfaceData {
@@ -137,6 +139,25 @@ mod win {
         ) -> i32;
 
         pub fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn SetDisplayConfig(
+            num_path_array_elements: u32,
+            path_array: *const c_void,
+            num_mode_info_array_elements: u32,
+            mode_info_array: *const c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// Switches Windows display topology to Extend (same Win32 API as Win+P -> Extend)
+    /// so the virtual 2nd monitor is an independent extended display, never a mirror.
+    pub fn set_extend_topology() -> bool {
+        unsafe {
+            SetDisplayConfig(0, null(), 0, null(), SDC_TOPOLOGY_EXTEND | SDC_APPLY) == 0
+        }
     }
 
     pub fn open_vdd_handle() -> Result<*mut c_void, String> {
@@ -323,11 +344,19 @@ impl VirtualDisplayManager {
         false
     }
 
-    /// Creates a real extended Desktop 2 virtual monitor via Parsec VDD and ensures Windows
-    /// extends onto it so apps can move there and your mouse cursor crosses the screen edge.
+    /// Creates a real extended Desktop 2 virtual monitor via Parsec VDD and enforces
+    /// Windows Extend topology (`SetDisplayConfig`) so it acts as an independent 2nd display
+    /// (never a mirror of the primary monitor).
     pub fn enable(&self) -> Result<u32, String> {
         let _guard = self.lock.lock().unwrap();
         if self.active.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            {
+                if ScreenStreamer::monitor_count() < 2 {
+                    let _ = win::set_extend_topology();
+                    thread::sleep(Duration::from_millis(400));
+                }
+            }
             return Ok(ScreenStreamer::monitor_count());
         }
 
@@ -359,17 +388,36 @@ impl VirtualDisplayManager {
                 win::close_handle(h);
             });
 
-            // Make sure Windows display mode is set to Extend (not Mirror/PC-only)
-            let _ = std::process::Command::new("DisplaySwitch.exe")
-                .arg("/extend")
-                .spawn();
+            // Wait briefly for Windows PnP to attach the new Parsec virtual monitor, then force Extend mode
+            // (identical to Win+P -> Extend) and retry until Windows exposes 2 distinct non-overlapping monitors.
+            thread::sleep(Duration::from_millis(300));
+            let _ = win::set_extend_topology();
 
-            // Wait up to 2.5s for Windows to enumerate the new extended monitor
-            let deadline = Instant::now() + Duration::from_millis(2500);
+            let deadline = Instant::now() + Duration::from_millis(4500);
+            let mut last_extend_try = Instant::now();
+            let mut tried_display_switch = false;
             let mut count = ScreenStreamer::monitor_count();
             while count < 2 && Instant::now() < deadline {
+                if last_extend_try.elapsed() >= Duration::from_millis(650) {
+                    if !win::set_extend_topology() && !tried_display_switch {
+                        tried_display_switch = true;
+                        let _ = std::process::Command::new("DisplaySwitch.exe")
+                            .arg("/extend")
+                            .spawn();
+                    }
+                    last_extend_try = Instant::now();
+                }
                 thread::sleep(Duration::from_millis(120));
                 count = ScreenStreamer::monitor_count();
+            }
+
+            if count < 2 {
+                // Clean up virtual display if Windows failed to extend onto it
+                self.active.store(false, Ordering::Relaxed);
+                return Err(
+                    "Virtual display was added but Windows stayed in single/mirror mode. Press Win+P -> Extend and try again."
+                        .into(),
+                );
             }
 
             Ok(count)

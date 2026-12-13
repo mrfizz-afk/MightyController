@@ -1,3 +1,5 @@
+use crate::ai_coding::{AiCodingManager, ApprovalDecisionResponse, IncomingApprovalPayload};
+use crate::ai_trackers::{AiTrackerManager, WebhookTrackerUpdate};
 use crate::audio_vol;
 use crate::commands;
 use crate::config::{AppConfig, SavedCommand, TrustedDevice};
@@ -6,11 +8,12 @@ use crate::input::{self, InputController};
 use crate::media::MediaReceiver;
 use crate::pairing;
 use crate::protocol::{
-    ClientMessage, DiscoveryReply, PairRequest, PairResponse, PublicCommand, RemoteFileEntry,
-    ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
+    ClientMessage, ClipboardEntry, DiscoveryReply, NotificationItem, PairRequest, PairResponse,
+    PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
 };
 use crate::screen::ScreenStreamer;
-use crate::stats::StatsMonitor;
+use crate::stats::{self, StatsMonitor};
+use crate::usb_watchdog::UsbWatchdog;
 use crate::vdisplay::VirtualDisplayManager;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -59,6 +62,13 @@ pub struct HostState {
     pub screen: ScreenStreamer,
     pub media: MediaReceiver,
     pub stats: StatsMonitor,
+    pub ai_trackers: Arc<AiTrackerManager>,
+    pub ai_coding: Arc<AiCodingManager>,
+    pub usb_watchdog: Arc<UsbWatchdog>,
+    pub clipboard_history: Mutex<Vec<ClipboardEntry>>,
+    pub clipboard_history_tx: tokio::sync::watch::Sender<Vec<ClipboardEntry>>,
+    pub notifications: Mutex<Vec<NotificationItem>>,
+    pub notifications_tx: tokio::sync::watch::Sender<Vec<NotificationItem>>,
     pub vdisplay: VirtualDisplayManager,
     pub desktop2_isolated_input: std::sync::atomic::AtomicBool,
     pub clipboard_tx: broadcast::Sender<String>,
@@ -80,6 +90,81 @@ impl HostState {
         list.truncate(25);
         drop(list);
         (self.ui_notify)();
+    }
+
+    pub fn record_clipboard(&self, text: String, source: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let id = format!("clip-{}", chrono::Utc::now().timestamp_millis());
+        let mut hist = self.clipboard_history.lock().unwrap();
+        hist.retain(|e| !(e.kind == "text" && e.text == text));
+        hist.insert(
+            0,
+            ClipboardEntry {
+                id,
+                kind: "text".into(),
+                text,
+                image_id: None,
+                source: source.to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+            },
+        );
+        hist.truncate(25);
+        let snap = hist.clone();
+        drop(hist);
+        let _ = self.clipboard_history_tx.send(snap);
+    }
+
+    pub fn record_clipboard_image(
+        &self,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        source: &str,
+    ) -> Option<String> {
+        let dir = clipboard_images_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let img_id = format!("img-{}", chrono::Utc::now().timestamp_millis());
+        let path = dir.join(format!("{}.png", img_id));
+        if std::fs::write(&path, png_bytes).is_err() {
+            return None;
+        }
+        let mut hist = self.clipboard_history.lock().unwrap();
+        hist.insert(
+            0,
+            ClipboardEntry {
+                id: img_id.clone(),
+                kind: "image".into(),
+                text: format!("Image {}×{} ({})", width, height, Self::format_bytes(png_bytes.len() as u64)),
+                image_id: Some(img_id.clone()),
+                source: source.to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+            },
+        );
+        hist.truncate(25);
+        let snap = hist.clone();
+        drop(hist);
+        let _ = self.clipboard_history_tx.send(snap);
+        Some(img_id)
+    }
+
+    pub fn push_notification(&self, source: &str, app: String, title: String, body: String) -> NotificationItem {
+        let item = NotificationItem {
+            id: format!("notif-{}", chrono::Utc::now().timestamp_millis()),
+            source: source.to_string(),
+            app,
+            title,
+            body,
+            timestamp: Local::now().format("%H:%M:%S").to_string(),
+        };
+        let mut list = self.notifications.lock().unwrap();
+        list.insert(0, item.clone());
+        list.truncate(30);
+        let snap = list.clone();
+        drop(list);
+        let _ = self.notifications_tx.send(snap);
+        item
     }
 
     pub fn validate_token(&self, token: &str) -> Option<TrustedDevice> {
@@ -107,6 +192,33 @@ impl HostState {
     }
 }
 
+/// Wraps `tokio::net::TcpListener` to enable `TCP_NODELAY` on every accepted socket,
+/// eliminating Nagle + Delayed ACK stalls (40-200 ms) on WebSocket screen frames & ACKs.
+struct NoDelayListener(tokio::net::TcpListener);
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 pub async fn run_lan_server(state: Arc<HostState>) {
     let (port, discovery_port) = {
         let cfg = state.config.lock().unwrap();
@@ -119,12 +231,38 @@ pub async fn run_lan_server(state: Arc<HostState>) {
         run_discovery_responder(disc_state, discovery_port).await;
     });
 
+    // Start AI tracker, AI coding session detector, Auto USB adb reverse watchdog, and PC clipboard watcher
+    state.ai_trackers.spawn_poll_loop();
+    state.ai_coding.spawn_detector_loop();
+    state.usb_watchdog.spawn(port);
+    spawn_pc_clipboard_watcher(state.clone());
+
     let app = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/pair", post(pair_handler))
         .route("/ws", get(ws_handler))
         .route("/api/files", get(list_files_handler).post(upload_file_handler))
         .route("/api/files/{filename}", get(download_file_handler))
+        .route("/api/fs/drives", get(crate::files_api::list_drives_handler))
+        .route("/api/fs/list", get(crate::files_api::list_dir_handler))
+        .route("/api/fs/mkdir", post(crate::files_api::mkdir_handler))
+        .route("/api/fs/rename", post(crate::files_api::rename_handler))
+        .route("/api/fs/delete", post(crate::files_api::delete_handler))
+        .route("/api/fs/copy", post(crate::files_api::copy_handler))
+        .route("/api/fs/move", post(crate::files_api::move_handler))
+        .route("/api/fs/open", post(crate::files_api::open_on_pc_handler))
+        .route("/api/fs/download", get(crate::files_api::fs_download_handler))
+        .route("/api/fs/upload", post(crate::files_api::fs_upload_handler))
+        .route(
+            "/api/ai-trackers",
+            get(list_ai_trackers_handler).post(push_ai_tracker_handler),
+        )
+        .route("/api/ai-coding", get(get_ai_coding_handler))
+        .route("/api/ai-attachment", post(upload_ai_attachment_handler))
+        .route("/api/ai-approval", post(post_ai_approval_handler))
+        .route("/api/clipboard/image", post(upload_clipboard_image_handler))
+        .route("/api/clipboard/image/{id}", get(download_clipboard_image_handler))
+        .route("/api/notify", post(post_notify_handler))
         .route("/stream/camera.mjpeg", get(camera_mjpeg_handler))
         .route("/camera", get(camera_html_handler))
         // Allow streaming file transfers up to 2 GB
@@ -136,7 +274,7 @@ pub async fn run_lan_server(state: Arc<HostState>) {
         Ok(listener) => {
             state.server_running.store(true, Ordering::Relaxed);
             state.log_activity("Server", format!("Listening on {}:{}", state.lan_ip, port));
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(NoDelayListener(listener), app).await {
                 state.server_running.store(false, Ordering::Relaxed);
                 state.log_activity("Error", format!("Server stopped: {}", e));
             }
@@ -271,9 +409,29 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
         let _ = sender.send(Message::Text(json.into())).await;
     }
 
+    let ai_init = ServerMessage::AiTrackers {
+        trackers: state.ai_trackers.current_snapshots(),
+    };
+    if let Ok(json) = serde_json::to_string(&ai_init) {
+        let _ = sender.send(Message::Text(json.into())).await;
+    }
+
+    let (usb_conn, usb_serial) = state.usb_watchdog.rx.borrow().clone();
+    if let Ok(json) = serde_json::to_string(&ServerMessage::UsbStatus {
+        connected: usb_conn,
+        serial: usb_serial,
+    }) {
+        let _ = sender.send(Message::Text(json.into())).await;
+    }
+
     let mut clipboard_rx = state.clipboard_tx.subscribe();
     let mut frame_rx = state.screen.frame_rx.clone();
     let mut stats_rx = state.stats.stats_rx.clone();
+    let mut ai_rx = state.ai_trackers.rx.clone();
+    let mut ai_coding_rx = state.ai_coding.rx.clone();
+    let mut usb_rx = state.usb_watchdog.rx.clone();
+    let mut clip_hist_rx = state.clipboard_history_tx.subscribe();
+    let mut notif_rx = state.notifications_tx.subscribe();
     let mut input_ctrl = InputController::new().ok();
     // Flow control: allow at most 2 screen frames in flight so TCP buffers never build multi-second lag
     let mut in_flight_frames: u32 = 0;
@@ -341,12 +499,63 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
                     }
                 }
             }
-            Ok(()) = frame_rx.changed(), if in_flight_frames < 2 => {
+            Ok(()) = ai_rx.changed() => {
+                let trackers = ai_rx.borrow_and_update().clone();
+                let msg = ServerMessage::AiTrackers { trackers };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = ai_coding_rx.changed() => {
+                let snap = ai_coding_rx.borrow_and_update().clone();
+                let msg = ServerMessage::AiCoding {
+                    sessions: snap.sessions,
+                    approvals: snap.approvals,
+                    prompts: snap.prompts,
+                    hooks_status: snap.hooks_status,
+                    available_models: snap.available_models,
+                };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = usb_rx.changed() => {
+                let (connected, serial) = usb_rx.borrow_and_update().clone();
+                let msg = ServerMessage::UsbStatus { connected, serial };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = clip_hist_rx.changed() => {
+                let items = clip_hist_rx.borrow_and_update().clone();
+                let msg = ServerMessage::ClipboardHistory { items };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = notif_rx.changed() => {
+                let items = notif_rx.borrow_and_update().clone();
+                let msg = ServerMessage::Notifications { items };
+                if let Ok(json) = serde_json::to_string(&msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(()) = frame_rx.changed(), if in_flight_frames < 4 => {
                 if state.screen.active.load(Ordering::Relaxed) {
                     let frame = frame_rx.borrow_and_update().clone();
                     if !frame.is_empty() {
                         in_flight_frames += 1;
-                        if sender.send(Message::Binary((*frame).clone().into())).await.is_err() {
+                        if sender.send(Message::Binary(frame)).await.is_err() {
                             break;
                         }
                     }
@@ -376,6 +585,12 @@ fn handle_client_message(
         ClientMessage::ScreenAck => None,
         ClientMessage::MouseMove { dx, dy } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 {
+                    // Never move Desktop 1's real cursor while interacting with Desktop 2
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse(dx, dy);
                 }
@@ -385,8 +600,7 @@ fn handle_client_message(
         ClientMessage::MouseMoveAbs { x, y } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
-                if mon >= 1 && isolated {
+                if mon >= 1 {
                     desktop2::isolated_move(x, y);
                 } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
@@ -396,6 +610,11 @@ fn handle_client_message(
         }
         ClientMessage::MouseClick { button, double } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 {
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.mouse_click(&button, double);
                 }
@@ -410,8 +629,7 @@ fn handle_client_message(
         } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
-                if mon >= 1 && isolated {
+                if mon >= 1 {
                     desktop2::isolated_tap(x, y, &button, double);
                 } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
@@ -422,6 +640,11 @@ fn handle_client_message(
         }
         ClientMessage::MouseDown { button } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 {
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.mouse_down(&button);
                 }
@@ -430,6 +653,11 @@ fn handle_client_message(
         }
         ClientMessage::MouseUp { button } => {
             if perms.allow_mouse {
+                let mon = state.screen.monitor_index.load(Ordering::Relaxed);
+                let streaming = state.screen.active.load(Ordering::Relaxed);
+                if streaming && mon >= 1 {
+                    return None;
+                }
                 if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.mouse_up(&button);
                 }
@@ -439,8 +667,7 @@ fn handle_client_message(
         ClientMessage::MouseDownAbs { x, y, button } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
-                if mon >= 1 && isolated {
+                if mon >= 1 {
                     desktop2::isolated_down(x, y, &button);
                 } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
@@ -452,8 +679,7 @@ fn handle_client_message(
         ClientMessage::MouseUpAbs { x, y, button } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
-                if mon >= 1 && isolated {
+                if mon >= 1 {
                     desktop2::isolated_up(x, y, &button);
                 } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.move_mouse_abs(x, y, mon);
@@ -465,10 +691,9 @@ fn handle_client_message(
         ClientMessage::MouseScroll { dx, dy } => {
             if perms.allow_mouse {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
                 let streaming = state.screen.active.load(Ordering::Relaxed);
-                if streaming && mon >= 1 && isolated {
-                    desktop2::isolated_scroll(dy);
+                if streaming && mon >= 1 {
+                    desktop2::isolated_scroll(dx, dy);
                 } else if let Some(ctrl) = input_ctrl.as_mut() {
                     let _ = ctrl.mouse_scroll(dx, dy);
                 }
@@ -478,9 +703,10 @@ fn handle_client_message(
         ClientMessage::KeyText { text } => {
             if perms.allow_keyboard {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
                 let streaming = state.screen.active.load(Ordering::Relaxed);
-                if streaming && mon >= 1 && isolated && desktop2::isolated_type_text(&text) {
+                if streaming && mon >= 1 {
+                    // Strictly isolated to Desktop 2 — never fall through to Desktop 1
+                    desktop2::isolated_type_text(&text);
                     return None;
                 }
                 if let Some(ctrl) = input_ctrl.as_mut() {
@@ -492,9 +718,10 @@ fn handle_client_message(
         ClientMessage::KeyPress { key } => {
             if perms.allow_keyboard {
                 let mon = state.screen.monitor_index.load(Ordering::Relaxed);
-                let isolated = state.desktop2_isolated_input.load(Ordering::Relaxed);
                 let streaming = state.screen.active.load(Ordering::Relaxed);
-                if streaming && mon >= 1 && isolated && desktop2::isolated_key_press(&key) {
+                if streaming && mon >= 1 {
+                    // Strictly isolated to Desktop 2 — never fall through to Desktop 1
+                    desktop2::isolated_key_press(&key);
                     return None;
                 }
                 if let Some(ctrl) = input_ctrl.as_mut() {
@@ -506,6 +733,7 @@ fn handle_client_message(
         ClientMessage::SetClipboard { text } => {
             if perms.allow_clipboard {
                 let _ = input::write_clipboard_text(&text);
+                state.record_clipboard(text, "Phone");
                 state.log_activity("Clipboard", "Updated PC clipboard from phone");
             }
             None
@@ -516,8 +744,19 @@ fn handle_client_message(
                     message: "Clipboard sync is disabled on PC".into(),
                 });
             }
-            match input::read_clipboard_text() {
-                Ok(text) => Some(ServerMessage::Clipboard { text }),
+            if let Ok(text) = input::read_clipboard_text() {
+                if !text.trim().is_empty() {
+                    state.record_clipboard(text.clone(), "PC");
+                    return Some(ServerMessage::Clipboard { text });
+                }
+            }
+            match input::read_clipboard_image_png() {
+                Ok((png, w, h)) => {
+                    state.record_clipboard_image(&png, w, h, "PC");
+                    Some(ServerMessage::ClipboardHistory {
+                        items: state.clipboard_history.lock().unwrap().clone(),
+                    })
+                }
                 Err(e) => Some(ServerMessage::Error { message: e }),
             }
         }
@@ -793,13 +1032,52 @@ fn handle_client_message(
                     .store(mw.clamp(640, 1920), Ordering::Relaxed);
             }
             if let Some(mi) = monitor_index {
-                state.screen.monitor_index.store(mi, Ordering::Relaxed);
+                let prev = state.screen.monitor_index.swap(mi, Ordering::Relaxed);
+                if prev != mi {
+                    state.screen.force_refresh.store(true, Ordering::Relaxed);
+                }
             }
+
+            let target_monitor = state.screen.monitor_index.load(Ordering::Relaxed);
+            let mut d2_status_reply: Option<ServerMessage> = None;
+
+            if enabled && target_monitor >= 1 {
+                let mut count = ScreenStreamer::monitor_count();
+                if count < 2 {
+                    match state.vdisplay.enable() {
+                        Ok(c) => {
+                            count = c;
+                            state.screen.force_refresh.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            state.screen.active.store(false, Ordering::Relaxed);
+                            state.log_activity("Display", format!("Desktop 2 start failed: {}", e));
+                            return Some(ServerMessage::Error { message: e });
+                        }
+                    }
+                }
+                if count < 2 {
+                    state.screen.active.store(false, Ordering::Relaxed);
+                    return Some(ServerMessage::Error {
+                        message: "No independent 2nd display detected. Install/enable Virtual Display Driver or connect a 2nd display in Extend mode.".into(),
+                    });
+                }
+                d2_status_reply = Some(ServerMessage::Desktop2Status {
+                    driver_installed: state.vdisplay.is_driver_installed(),
+                    virtual_active: state.vdisplay.is_active(),
+                    monitor_count: count,
+                    isolated_input: state.desktop2_isolated_input.load(Ordering::Relaxed),
+                });
+            }
+
             state.screen.active.store(enabled, Ordering::Relaxed);
-            let mon_label = if state.screen.monitor_index.load(Ordering::Relaxed) == 0 {
+            if enabled {
+                state.screen.force_refresh.store(true, Ordering::Relaxed);
+            }
+            let mon_label = if target_monitor == 0 {
                 "Primary Display"
             } else {
-                "2nd Display"
+                "Desktop 2 (Extended)"
             };
             state.log_activity(
                 "Screen",
@@ -809,7 +1087,7 @@ fn handle_client_message(
                     "Phone stopped screen share".into()
                 },
             );
-            None
+            d2_status_reply
         }
         ClientMessage::SetPhoneMic { enabled } => {
             state.media.mic_active.store(enabled, Ordering::Relaxed);
@@ -853,6 +1131,323 @@ fn handle_client_message(
             }
             state.stats.active.store(enabled, Ordering::Relaxed);
             None
+        }
+        ClientMessage::RequestAiTrackers => Some(ServerMessage::AiTrackers {
+            trackers: state.ai_trackers.current_snapshots(),
+        }),
+        ClientMessage::RefreshAiTrackers => {
+            state.ai_trackers.trigger_refresh();
+            Some(ServerMessage::AiTrackers {
+                trackers: state.ai_trackers.current_snapshots(),
+            })
+        }
+        ClientMessage::UpsertAiTracker { config } => {
+            let new_list = {
+                let mut cfg = state.config.lock().unwrap();
+                if let Some(existing) = cfg.ai_trackers.iter_mut().find(|t| t.id == config.id) {
+                    *existing = config.clone();
+                } else {
+                    cfg.ai_trackers.push(config.clone());
+                }
+                let _ = cfg.save();
+                cfg.ai_trackers.clone()
+            };
+            state.ai_trackers.set_configs(new_list);
+            state.log_activity("AI", format!("Saved AI tracker '{}'", config.name));
+            Some(ServerMessage::AiTrackers {
+                trackers: state.ai_trackers.current_snapshots(),
+            })
+        }
+        ClientMessage::DeleteAiTracker { id } => {
+            let new_list = {
+                let mut cfg = state.config.lock().unwrap();
+                cfg.ai_trackers.retain(|t| t.id != id);
+                let _ = cfg.save();
+                cfg.ai_trackers.clone()
+            };
+            state.ai_trackers.set_configs(new_list);
+            state.ai_trackers.remove_snapshot(&id);
+            state.log_activity("AI", "Removed AI tracker");
+            Some(ServerMessage::AiTrackers {
+                trackers: state.ai_trackers.current_snapshots(),
+            })
+        }
+        ClientMessage::RequestAudioSessions => Some(ServerMessage::AudioSessions {
+            sessions: audio_vol::list_app_audio_sessions(),
+        }),
+        ClientMessage::SetAppVolume { pid, level } => {
+            audio_vol::set_app_volume(pid, level);
+            Some(ServerMessage::AudioSessions {
+                sessions: audio_vol::list_app_audio_sessions(),
+            })
+        }
+        ClientMessage::SetAppMute { pid, muted } => {
+            audio_vol::set_app_muted(pid, muted);
+            Some(ServerMessage::AudioSessions {
+                sessions: audio_vol::list_app_audio_sessions(),
+            })
+        }
+        ClientMessage::RequestProcesses => Some(ServerMessage::Processes {
+            processes: stats::list_top_processes(),
+        }),
+        ClientMessage::KillProcess { pid } => match stats::kill_process(pid) {
+            Ok(msg) => {
+                state.log_activity("Process", &msg);
+                Some(ServerMessage::Processes {
+                    processes: stats::list_top_processes(),
+                })
+            }
+            Err(e) => Some(ServerMessage::Error { message: e }),
+        },
+        ClientMessage::RequestAiCoding => {
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::RespondAiApproval {
+            id,
+            decision,
+            reply_text,
+        } => {
+            state
+                .ai_coding
+                .resolve_approval(&id, &decision, reply_text);
+            state.log_activity("AI", format!("Approval {}: {}", id, decision));
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::RunAiPrompt {
+            tool,
+            prompt,
+            cwd,
+            model,
+            effort,
+            attachments,
+        } => {
+            state.log_activity("AI", format!("Prompt ({}): {}", tool, prompt));
+            state
+                .ai_coding
+                .spawn_ai_prompt(tool, prompt, cwd, model, effort, attachments);
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::DeleteAiPrompt { id } => {
+            state.ai_coding.delete_prompt(&id);
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::ClearAiPrompts => {
+            state.ai_coding.clear_prompts();
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::InstallAiHooks => {
+            let port = state.config.lock().unwrap().port;
+            let status = state.ai_coding.install_hooks(port);
+            state.log_activity("AI", format!("Hooks: {}", status));
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::TestAiApproval => {
+            let _ = state.ai_coding.create_approval(IncomingApprovalPayload {
+                tool: Some("Antigravity / AI".into()),
+                title: "Confirm action or give custom input?".into(),
+                detail: Some("Test notification from PC — try Accept, Reject, or Custom reply.".into()),
+                wait_for_decision: Some(false),
+            });
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::RequestClipboardHistory => Some(ServerMessage::ClipboardHistory {
+            items: state.clipboard_history.lock().unwrap().clone(),
+        }),
+        ClientMessage::CopyClipboardToPc { mode, id } => {
+            if !perms.allow_clipboard {
+                return Some(ServerMessage::Error {
+                    message: "Clipboard sync is disabled on PC".into(),
+                });
+            }
+            let hist = state.clipboard_history.lock().unwrap().clone();
+            match mode.as_str() {
+                "all" => {
+                    let combined: String = hist
+                        .iter()
+                        .filter(|e| e.kind == "text" && !e.text.trim().is_empty())
+                        .map(|e| e.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n---\n");
+                    if !combined.is_empty() {
+                        let _ = input::write_clipboard_text(&combined);
+                        state.log_activity("Clipboard", "Copied full clipboard history to PC");
+                    }
+                }
+                "item" => {
+                    if let Some(target_id) = id {
+                        if let Some(entry) = hist.iter().find(|e| e.id == target_id) {
+                            copy_entry_to_pc_clipboard(&state, entry);
+                        }
+                    }
+                }
+                _ => {
+                    // "recent"
+                    if let Some(first) = hist.first() {
+                        copy_entry_to_pc_clipboard(&state, first);
+                    }
+                }
+            }
+            None
+        }
+        ClientMessage::PushNotification { app, title, body } => {
+            state.log_activity("Phone", format!("[{}] {}: {}", app, title, body));
+            state.push_notification("Phone", app, title, body);
+            None
+        }
+        ClientMessage::RequestNotifications => Some(ServerMessage::Notifications {
+            items: state.notifications.lock().unwrap().clone(),
+        }),
+    }
+}
+
+fn is_local_or_authed(state: &HostState, headers: &HeaderMap) -> bool {
+    if let Some(tok) = headers
+        .get("x-onecontroll-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        if state.validate_token(tok).is_some() {
+            return true;
+        }
+    }
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
+            return true;
+        }
+    }
+    false
+}
+
+async fn list_ai_trackers_handler(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::protocol::AiTrackerSnapshot>>, StatusCode> {
+    if !is_local_or_authed(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(state.ai_trackers.current_snapshots()))
+}
+
+/// Local Webhook Push endpoint (`POST http://127.0.0.1:7878/api/ai-trackers`)
+/// Lets browser userscripts (ChatGPT Plus, Claude Pro, Cursor, Gemini) or local scripts
+/// push live remaining credits/tokens straight to the phone!
+async fn push_ai_tracker_handler(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Json(payload): Json<WebhookTrackerUpdate>,
+) -> Result<Json<crate::protocol::AiTrackerSnapshot>, StatusCode> {
+    if !is_local_or_authed(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let snap = state.ai_trackers.apply_webhook_update(payload);
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Deserialize)]
+struct IncomingNotifyPayload {
+    app: Option<String>,
+    title: String,
+    body: Option<String>,
+}
+
+async fn post_notify_handler(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Json(payload): Json<IncomingNotifyPayload>,
+) -> Result<Json<NotificationItem>, StatusCode> {
+    if !is_local_or_authed(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let item = state.push_notification(
+        "PC",
+        payload.app.unwrap_or_else(|| "Windows".into()),
+        payload.title,
+        payload.body.unwrap_or_default(),
+    );
+    Ok(Json(item))
+}
+
+async fn post_ai_approval_handler(
+    State(state): State<Arc<HostState>>,
+    headers: HeaderMap,
+    Json(payload): Json<IncomingApprovalPayload>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_local_or_authed(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let wait = payload.wait_for_decision.unwrap_or(false);
+    let (req, rx) = state.ai_coding.create_approval(payload);
+    state.log_activity("AI", format!("Approval requested: {}", req.title));
+    if !wait {
+        return Ok(Json(serde_json::json!({
+            "id": req.id,
+            "status": "pending"
+        })));
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
+        Ok(Ok(ApprovalDecisionResponse {
+            id,
+            decision,
+            reply_text,
+        })) => Ok(Json(serde_json::json!({
+            "id": id,
+            "decision": decision,
+            "reply_text": reply_text
+        }))),
+        _ => {
+            state.ai_coding.resolve_approval(&req.id, "timeout", None);
+            Ok(Json(serde_json::json!({
+                "id": req.id,
+                "decision": "timeout"
+            })))
         }
     }
 }
@@ -1047,5 +1642,263 @@ async fn download_file_handler(
         .header(header::CONTENT_LENGTH, size_bytes)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn clipboard_images_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        return std::path::PathBuf::from(la)
+            .join("OneControll")
+            .join("clipboard_images");
+    }
+    directories::BaseDirs::new()
+        .map(|b| b.data_local_dir().join("OneControll").join("clipboard_images"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".onecontroll-clip-images"))
+}
+
+fn copy_entry_to_pc_clipboard(state: &HostState, entry: &ClipboardEntry) {
+    if entry.kind == "image" {
+        if let Some(ref img_id) = entry.image_id {
+            let path = clipboard_images_dir().join(format!("{}.png", img_id));
+            if let Ok(bytes) = std::fs::read(&path) {
+                if input::write_clipboard_image_bytes(&bytes).is_ok() {
+                    state.log_activity("Clipboard", format!("Copied {} to PC clipboard", entry.text));
+                }
+            }
+        }
+    } else if !entry.text.trim().is_empty() {
+        let _ = input::write_clipboard_text(&entry.text);
+        state.log_activity("Clipboard", "Copied clip to PC clipboard");
+    }
+}
+
+fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    let step = (bytes.len() / 256).max(1);
+    for b in bytes.iter().step_by(step) {
+        b.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn spawn_pc_clipboard_watcher(state: Arc<HostState>) {
+    tokio::spawn(async move {
+        let mut last_text = String::new();
+        let mut last_img_hash: u64 = 0;
+        // Seed initial state so we don't immediately re-record stale boot clipboard
+        if let Ok(t) = tokio::task::spawn_blocking(input::read_clipboard_text)
+            .await
+            .unwrap_or(Err(String::new()))
+        {
+            last_text = t;
+        } else if let Ok((png, _, _)) = tokio::task::spawn_blocking(input::read_clipboard_image_png)
+            .await
+            .unwrap_or(Err(String::new()))
+        {
+            last_img_hash = fast_hash_bytes(&png);
+        }
+
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let allow = state.config.lock().unwrap().permissions.allow_clipboard;
+            if !allow {
+                continue;
+            }
+            let text_res = tokio::task::spawn_blocking(input::read_clipboard_text).await;
+            if let Ok(Ok(t)) = text_res {
+                if !t.trim().is_empty() && t != last_text {
+                    last_text = t.clone();
+                    let already_top = state
+                        .clipboard_history
+                        .lock()
+                        .unwrap()
+                        .first()
+                        .map(|e| e.kind == "text" && e.text == t)
+                        .unwrap_or(false);
+                    if !already_top {
+                        state.record_clipboard(t, "PC");
+                    }
+                }
+                continue;
+            }
+            let img_res = tokio::task::spawn_blocking(input::read_clipboard_image_png).await;
+            if let Ok(Ok((png, w, h))) = img_res {
+                let hash = fast_hash_bytes(&png);
+                if hash != last_img_hash && hash != 0 {
+                    last_img_hash = hash;
+                    state.record_clipboard_image(&png, w, h, "PC");
+                }
+            }
+        }
+    });
+}
+
+/// `GET /api/ai-coding` — lets any PC-side AI or script read all persisted phone AI command results & storage paths.
+async fn get_ai_coding_handler(State(state): State<Arc<HostState>>) -> Json<serde_json::Value> {
+    let snap = state.ai_coding.snapshot();
+    Json(serde_json::json!({
+        "storage_json": crate::ai_coding::ai_prompts_json_path().to_string_lossy(),
+        "storage_chats_dir": crate::ai_coding::ai_chats_dir().to_string_lossy(),
+        "hooks_status": snap.hooks_status,
+        "sessions": snap.sessions,
+        "approvals": snap.approvals,
+        "prompts": snap.prompts,
+        "available_models": snap.available_models,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+fn validate_req_token(headers: &HeaderMap, query: &TokenQuery, state: &HostState) -> bool {
+    if let Some(t) = extract_bearer_token(headers) {
+        if state.validate_token(t).is_some() {
+            return true;
+        }
+    }
+    if let Some(ref t) = query.token {
+        if state.validate_token(t).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// `POST /api/ai-attachment` — uploads an image or PDF from the phone so PC AI tools can inspect it directly.
+async fn upload_ai_attachment_handler(
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<HostState>>,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !validate_req_token(&headers, &query, &state) {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid token".into()));
+    }
+    let dir = crate::ai_coding::ai_attachments_dir();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let raw_name = field
+            .file_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "attachment.bin".into());
+        let safe_name = sanitize_filename(&raw_name).unwrap_or_else(|| "attachment.bin".into());
+        let ts = chrono::Utc::now().timestamp_millis();
+        let dest_name = format!("{}-{}", ts, safe_name);
+        let dest = dir.join(&dest_name);
+        let mut file = tokio::fs::File::create(&dest)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        let _ = file.flush().await;
+        state.log_activity("AI", format!("Attached '{}' for AI", safe_name));
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "path": dest.to_string_lossy(),
+            "name": safe_name,
+        })));
+    }
+    Err((StatusCode::BAD_REQUEST, "No file uploaded".into()))
+}
+
+/// `POST /api/clipboard/image` — receives an image from the phone, writes it to the PC clipboard, and records it in history.
+async fn upload_clipboard_image_handler(
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<HostState>>,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !validate_req_token(&headers, &query, &state) {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid token".into()));
+    }
+    if !state.config.lock().unwrap().permissions.allow_clipboard {
+        return Err((StatusCode::FORBIDDEN, "Clipboard sync disabled on PC".into()));
+    }
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        {
+            if bytes.len() + chunk.len() > 25 * 1024 * 1024 {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "Image exceeds 25 MB".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let bytes_for_cb = bytes.clone();
+        let (w, h) = tokio::task::spawn_blocking(move || input::write_clipboard_image_bytes(&bytes_for_cb))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        // Re-encode to PNG if needed so /api/clipboard/image/{id} always serves clean PNG
+        let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok(out)
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let img_id = state
+            .record_clipboard_image(&png_bytes, w, h, "Phone")
+            .unwrap_or_default();
+        state.log_activity("Clipboard", format!("Copied phone image ({}×{}) to PC", w, h));
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "id": img_id,
+            "width": w,
+            "height": h,
+        })));
+    }
+    Err((StatusCode::BAD_REQUEST, "No image uploaded".into()))
+}
+
+/// `GET /api/clipboard/image/{id}` — serves a synced clipboard image (PNG) to the phone.
+async fn download_clipboard_image_handler(
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    Path(id): Path<String>,
+    State(state): State<Arc<HostState>>,
+) -> Result<Response, StatusCode> {
+    if !validate_req_token(&headers, &query, &state) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let safe = sanitize_filename(&id).ok_or(StatusCode::BAD_REQUEST)?;
+    let path = clipboard_images_dir().join(format!("{}.png", safe));
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::from(bytes))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

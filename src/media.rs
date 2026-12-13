@@ -154,6 +154,10 @@ impl MediaReceiver {
                 .expect("camera worker rt");
 
             rt.block_on(async move {
+                let mut last_preview_at = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(100))
+                    .unwrap_or_else(std::time::Instant::now);
+
                 while rx.changed().await.is_ok() {
                     let jpeg_bytes = rx.borrow_and_update().clone();
                     if jpeg_bytes.is_empty() {
@@ -161,6 +165,14 @@ impl MediaReceiver {
                     }
                     let rot = rotation.load(Ordering::Relaxed);
                     let mirror = mirror_flag.load(Ordering::Relaxed);
+                    let need_vcam = vcam.active.load(Ordering::Relaxed);
+                    let need_transformed_mjpeg = (rot != 0 || mirror) && camera_tx.receiver_count() > 0;
+                    let need_preview = last_preview_at.elapsed() >= std::time::Duration::from_millis(100);
+
+                    // Skip CPU JPEG decode completely on frames that only need raw MJPEG passthrough
+                    if !need_vcam && !need_transformed_mjpeg && !need_preview {
+                        continue;
+                    }
 
                     if let Ok(mut img) = image::load_from_memory(&jpeg_bytes) {
                         if rot != 0 {
@@ -181,10 +193,15 @@ impl MediaReceiver {
                         };
                         let (w, h) = rgb.dimensions();
 
+                        // Feed native Windows 11 Virtual Camera FIRST for lowest Discord/Zoom latency
+                        if need_vcam {
+                            vcam.write_rgb_frame(w, h, rgb.as_raw());
+                        }
+
                         // If rotated/mirrored, push transformed JPEG to OBS/Browser MJPEG stream
-                        if (rot != 0 || mirror) && camera_tx.receiver_count() > 0 {
+                        if need_transformed_mjpeg {
                             let mut out_jpeg = Vec::with_capacity(jpeg_bytes.len());
-                            let mut enc = JpegEncoder::new_with_quality(&mut out_jpeg, 68);
+                            let mut enc = JpegEncoder::new_with_quality(&mut out_jpeg, 62);
                             if enc
                                 .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
                                 .is_ok()
@@ -193,11 +210,35 @@ impl MediaReceiver {
                             }
                         }
 
-                        // Feed native Windows 11 Virtual Camera shared memory (1280x720 NV12)
-                        vcam.write_rgb_frame(w, h, rgb.as_raw());
-
-                        // Lightweight UI preview update (does NOT trigger full sync_ui or QR re-render!)
-                        preview_notify(w, h, rgb.into_raw());
+                        // Throttled (~15 FPS) downscaled Slint UI preview so 1080p60 never swamps the UI thread
+                        if need_preview {
+                            last_preview_at = std::time::Instant::now();
+                            if w > 480 {
+                                let pw = 480u32;
+                                let ph = ((h as f32 * (pw as f32 / w as f32)).round() as u32).max(2);
+                                let src = rgb.as_raw();
+                                let mut small = vec![0u8; (pw * ph * 3) as usize];
+                                let sw = w as usize;
+                                let sh = h as usize;
+                                let mut x_map = [0usize; 480];
+                                for dx in 0..pw as usize {
+                                    x_map[dx] = ((dx * sw) / pw as usize) * 3;
+                                }
+                                let src_stride = sw * 3;
+                                for (dy, dst_row) in small.chunks_exact_mut((pw * 3) as usize).enumerate() {
+                                    let sy = (dy * sh) / ph as usize;
+                                    let srow = &src[sy * src_stride..(sy + 1) * src_stride];
+                                    for (dst_px, &sx_off) in dst_row.chunks_exact_mut(3).zip(x_map.iter()) {
+                                        dst_px[0] = srow[sx_off];
+                                        dst_px[1] = srow[sx_off + 1];
+                                        dst_px[2] = srow[sx_off + 2];
+                                    }
+                                }
+                                preview_notify(pw, ph, small);
+                            } else {
+                                preview_notify(w, h, rgb.into_raw());
+                            }
+                        }
                     }
                 }
             });

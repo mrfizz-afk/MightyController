@@ -40,6 +40,40 @@ impl Default for Permissions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTrackerConfig {
+    pub id: String,
+    pub name: String,
+    /// One of: "openrouter", "deepseek", "elevenlabs", "openai_admin", "anthropic_admin", "custom_json", "local_cmd", "webhook"
+    pub provider: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub remaining_path: String,
+    #[serde(default)]
+    pub total_path: String,
+    #[serde(default = "default_ai_budget")]
+    pub total_budget: f32,
+    #[serde(default = "default_ai_unit")]
+    pub unit: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_ai_budget() -> f32 {
+    100.0
+}
+
+fn default_ai_unit() -> String {
+    "$".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub port: u16,
     pub discovery_port: u16,
@@ -49,6 +83,8 @@ pub struct AppConfig {
     pub screen_quality: u8,
     pub trusted_devices: Vec<TrustedDevice>,
     pub commands: Vec<SavedCommand>,
+    #[serde(default)]
+    pub ai_trackers: Vec<AiTrackerConfig>,
 }
 
 impl AppConfig {
@@ -137,6 +173,7 @@ impl AppConfig {
             screen_quality: 65,
             trusted_devices: Vec::new(),
             commands: Self::default_commands(),
+            ai_trackers: Vec::new(),
         };
         let _ = fs::create_dir_all(&cfg.download_dir);
         let _ = cfg.save();

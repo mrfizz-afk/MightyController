@@ -13,6 +13,7 @@
 #include <ksmedia.h>
 #include <ksproxy.h>
 #include <shlwapi.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <thread>
 #include <mutex>
@@ -24,6 +25,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "winmm.lib")
 
 // {7E4A91B2-5C3D-4F18-9A62-1D8E3B5F7A21}
 DEFINE_GUID(CLSID_OneControllVCam,
@@ -131,6 +133,8 @@ private:
     const OneControllShm* m_pShm = nullptr;
     LONGLONG m_frameIndex = 0;
     ULONGLONG m_startTickMs = 0;
+    LONG m_lastSeq = -1;
+    bool m_timerActive = false;
 };
 
 // ============================================================================
@@ -198,6 +202,10 @@ OneControllStream::OneControllStream(OneControllSource* pSource, IMFStreamDescri
 }
 
 OneControllStream::~OneControllStream() {
+    if (m_timerActive) {
+        timeEndPeriod(1);
+        m_timerActive = false;
+    }
     CloseSharedMemory();
     if (m_pEventQueue) m_pEventQueue->Release();
     if (m_pSD) m_pSD->Release();
@@ -344,7 +352,12 @@ HRESULT OneControllStream::Start(const PROPVARIANT* pvarStartPosition) {
     if (m_shutdown) return MF_E_SHUTDOWN;
     m_state = MF_STREAM_STATE_RUNNING;
     m_frameIndex = 0;
+    m_lastSeq = -1;
     m_startTickMs = GetTickCount64();
+    if (!m_timerActive) {
+        timeBeginPeriod(1);
+        m_timerActive = true;
+    }
     OpenSharedMemory();
     return m_pEventQueue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, pvarStartPosition);
 }
@@ -353,6 +366,10 @@ HRESULT OneControllStream::Stop() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_shutdown) return MF_E_SHUTDOWN;
     m_state = MF_STREAM_STATE_STOPPED;
+    if (m_timerActive) {
+        timeEndPeriod(1);
+        m_timerActive = false;
+    }
     return m_pEventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
 }
 
@@ -360,23 +377,41 @@ HRESULT OneControllStream::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_shutdown = true;
     m_state = MF_STREAM_STATE_STOPPED;
+    if (m_timerActive) {
+        timeEndPeriod(1);
+        m_timerActive = false;
+    }
     CloseSharedMemory();
     if (m_pEventQueue) m_pEventQueue->Shutdown();
     return S_OK;
 }
 
 STDMETHODIMP OneControllStream::RequestSample(IUnknown* pToken) {
+    bool hasNewLiveFrame = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_shutdown) return MF_E_SHUTDOWN;
         if (m_state != MF_STREAM_STATE_RUNNING) return MF_E_INVALIDREQUEST;
+        if (!m_pShm) OpenSharedMemory();
+        if (m_pShm && m_pShm->active == 1) {
+            LONG curSeq = m_pShm->seq;
+            if (curSeq != m_lastSeq) {
+                hasNewLiveFrame = true;
+                m_lastSeq = curSeq;
+            }
+        }
     }
 
-    // Pace frames at ~30 FPS outside the lock
-    ULONGLONG targetMs = m_startTickMs + (ULONGLONG)(m_frameIndex * 1000 / kCamFps);
-    ULONGLONG nowMs = GetTickCount64();
-    if (targetMs > nowMs && (targetMs - nowMs) < 80) {
-        Sleep((DWORD)(targetMs - nowMs));
+    // Deliver fresh live camera frames immediately; only pace duplicate/standby frames at 30 FPS
+    if (!hasNewLiveFrame) {
+        ULONGLONG targetMs = m_startTickMs + (ULONGLONG)(m_frameIndex * 1000 / kCamFps);
+        ULONGLONG nowMs = GetTickCount64();
+        if (targetMs > nowMs && (targetMs - nowMs) < 50) {
+            Sleep((DWORD)(targetMs - nowMs));
+        }
+    } else {
+        m_startTickMs = GetTickCount64();
+        m_frameIndex = 0;
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);

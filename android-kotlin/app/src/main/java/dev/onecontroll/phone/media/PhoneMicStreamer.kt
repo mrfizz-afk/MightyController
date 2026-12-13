@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.log10
 import kotlin.math.sqrt
 
 class PhoneMicStreamer(
@@ -36,6 +37,9 @@ class PhoneMicStreamer(
 
     private val _level = MutableStateFlow(0f)
     val level = _level.asStateFlow()
+
+    private val _db = MutableStateFlow(-60f)
+    val db = _db.asStateFlow()
 
     fun setMuted(value: Boolean) {
         _muted.value = value
@@ -105,6 +109,9 @@ class PhoneMicStreamer(
                         }
                         val rms = sqrt(sumSq / (read / 2).coerceAtLeast(1))
                         _level.value = (rms * 3.2).toFloat().coerceIn(0f, 1f)
+                        val rawDb = if (rms > 1e-4) (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f) else -60f
+                        // Smooth decay for crisp, readable dB meter
+                        _db.value = if (rawDb > _db.value) rawDb else (_db.value * 0.72f + rawDb * 0.28f)
 
                         if (!_muted.value) {
                             client.sendBinary(BIN_MIC_PCM16, buffer, read)
@@ -120,6 +127,7 @@ class PhoneMicStreamer(
     fun stop() {
         _active.value = false
         _level.value = 0f
+        _db.value = -60f
         job?.cancel()
         job = null
         runCatching { aec?.release() }
