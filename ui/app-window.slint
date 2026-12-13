@@ -1,10 +1,11 @@
 import { Theme } from "theme.slint";
-import { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem } from "models.slint";
+import { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem, PhoneFileItem } from "models.slint";
 import { IconWifi, IconMouse, IconFolder, IconTerminal } from "icons.slint";
 import { OverviewView } from "views/overview.slint";
 import { RemoteView } from "views/remote.slint";
 import { FilesView } from "views/files.slint";
 import { CommandsView } from "views/commands.slint";
+import { PhoneMirrorView } from "views/phone_mirror.slint";
 
 export { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem }
 
@@ -99,9 +100,21 @@ export component AppWindow inherits Window {
     // File Share state
     in property <string> download-dir: "";
     in property <[FileTransferItem]> transfers;
+    in property <string> phone-current-path: "/storage/emulated/0";
+    in property <bool> phone-can-go-up: false;
+    in property <bool> phone-permission-needed: false;
+    in property <string> phone-fs-status: "Connect a phone to browse phone storage";
+    in property <string> phone-clipboard-label: "";
+    in property <[PhoneFileItem]> phone-files;
 
     // Commands state
     in property <[CustomCommandItem]> commands;
+
+    // Phone Mirror state
+    in property <bool> mirror-active: false;
+    in property <string> mirror-serial: "";
+    in property <string> mirror-status: "No ADB phone detected";
+    in property <image> mirror-frame;
 
     // Transient status message
     in property <string> status-banner: "";
@@ -124,10 +137,37 @@ export component AppWindow inherits Window {
     callback copy-camera-url();
     callback open-download-folder();
     callback clear-transfer-history();
+    callback phone-fs-open(string);
+    callback phone-fs-up();
+    callback phone-fs-refresh();
+    callback phone-fs-search(string);
+    callback phone-fs-mkdir(string);
+    callback phone-fs-rename(string, string);
+    callback phone-fs-copy(string, string);
+    callback phone-fs-move(string, string);
+    callback phone-fs-paste();
+    callback phone-fs-clear-clipboard();
+    callback phone-fs-delete(string);
+    callback phone-fs-download(string);
+    callback phone-fs-send-pc-file();
+    callback phone-fs-request-permission();
     callback run-command(string);
     callback toggle-command(string, bool);
     callback delete-command(string);
     callback add-command(string, string, string);
+    callback toggle-mirror();
+    callback refresh-adb();
+    callback connect-wireless-adb(string);
+    callback phone-tap(float, float);
+    callback phone-swipe(float, float, float, float);
+    callback phone-key(int);
+    callback phone-send-text(string);
+    callback phone-paste-clipboard();
+    callback phone-screenshot();
+    callback phone-install-apk();
+    callback phone-rotate();
+    callback phone-notifications();
+    callback launch-scrcpy();
 
     HorizontalLayout {
         // Left navigation rail
@@ -218,6 +258,24 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             IconTerminal { icon-color: root.active-tab == 3 ? Theme.accent : Theme.text-secondary; }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "Phone Mirror";
+                        selected: root.active-tab == 4;
+                        badge-active: root.mirror-active;
+                        clicked => { root.active-tab = 4; }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 14px;
+                                height: 20px;
+                                border-radius: 3px;
+                                border-width: 1.5px;
+                                border-color: root.active-tab == 4 ? Theme.accent : Theme.text-secondary;
+                                background: transparent;
+                            }
                         }
                     }
                 }
@@ -344,8 +402,29 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 download-dir: root.download-dir;
                 transfers: root.transfers;
+                phone-connected: root.connected-device-name != "";
+                phone-current-path: root.phone-current-path;
+                phone-can-go-up: root.phone-can-go-up;
+                phone-permission-needed: root.phone-permission-needed;
+                phone-fs-status: root.phone-fs-status;
+                phone-clipboard-label: root.phone-clipboard-label;
+                phone-files: root.phone-files;
                 open-download-folder => { root.open-download-folder(); }
                 clear-transfer-history => { root.clear-transfer-history(); }
+                phone-fs-open(p) => { root.phone-fs-open(p); }
+                phone-fs-up => { root.phone-fs-up(); }
+                phone-fs-refresh => { root.phone-fs-refresh(); }
+                phone-fs-search(q) => { root.phone-fs-search(q); }
+                phone-fs-mkdir(n) => { root.phone-fs-mkdir(n); }
+                phone-fs-rename(p, n) => { root.phone-fs-rename(p, n); }
+                phone-fs-copy(p, n) => { root.phone-fs-copy(p, n); }
+                phone-fs-move(p, n) => { root.phone-fs-move(p, n); }
+                phone-fs-paste => { root.phone-fs-paste(); }
+                phone-fs-clear-clipboard => { root.phone-fs-clear-clipboard(); }
+                phone-fs-delete(p) => { root.phone-fs-delete(p); }
+                phone-fs-download(p) => { root.phone-fs-download(p); }
+                phone-fs-send-pc-file => { root.phone-fs-send-pc-file(); }
+                phone-fs-request-permission => { root.phone-fs-request-permission(); }
             }
 
             if root.active-tab == 3 : CommandsView {
@@ -355,6 +434,27 @@ export component AppWindow inherits Window {
                 toggle-command(id, en) => { root.toggle-command(id, en); }
                 delete-command(id) => { root.delete-command(id); }
                 add-command(n, s, d) => { root.add-command(n, s, d); }
+            }
+
+            if root.active-tab == 4 : PhoneMirrorView {
+                vertical-stretch: 1;
+                mirror-active: root.mirror-active;
+                mirror-serial: root.mirror-serial;
+                mirror-status: root.mirror-status;
+                mirror-frame: root.mirror-frame;
+                toggle-mirror => { root.toggle-mirror(); }
+                refresh-adb => { root.refresh-adb(); }
+                connect-wireless-adb(ip) => { root.connect-wireless-adb(ip); }
+                phone-tap(x, y) => { root.phone-tap(x, y); }
+                phone-swipe(x1, y1, x2, y2) => { root.phone-swipe(x1, y1, x2, y2); }
+                phone-key(k) => { root.phone-key(k); }
+                phone-send-text(t) => { root.phone-send-text(t); }
+                phone-paste-clipboard => { root.phone-paste-clipboard(); }
+                phone-screenshot => { root.phone-screenshot(); }
+                phone-install-apk => { root.phone-install-apk(); }
+                phone-rotate => { root.phone-rotate(); }
+                phone-notifications => { root.phone-notifications(); }
+                launch-scrcpy => { root.launch-scrcpy(); }
             }
         }
     }

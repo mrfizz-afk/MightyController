@@ -82,7 +82,10 @@ pub enum ClientMessage {
         effort: Option<String>,
         #[serde(default)]
         attachments: Vec<String>,
+        #[serde(default)]
+        reply_to_id: Option<String>,
     },
+    StopAiPrompt { id: String },
     DeleteAiPrompt { id: String },
     ClearAiPrompts,
     InstallAiHooks,
@@ -91,6 +94,41 @@ pub enum ClientMessage {
     CopyClipboardToPc { mode: String, id: Option<String> },
     PushNotification { app: String, title: String, body: String },
     RequestNotifications,
+    PhoneFsListResult {
+        req_id: String,
+        path: String,
+        parent: Option<String>,
+        entries: Vec<PhoneFsEntry>,
+        #[serde(default)]
+        permission_needed: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    PhoneFsOpResult {
+        req_id: String,
+        ok: bool,
+        message: String,
+    },
+    RefreshWirelessBatteries,
+    SetWirelessDevicePref {
+        key: String,
+        #[serde(default)]
+        alias: Option<String>,
+        #[serde(default)]
+        hidden: Option<bool>,
+        /// -1 = use default, 0 = off, 5..=40 = custom threshold
+        #[serde(default)]
+        alert_threshold: Option<i16>,
+    },
+    SetWirelessAlertSettings {
+        default_threshold: u8,
+        warn_10_5: bool,
+        notify_full: bool,
+    },
+    ClearWirelessHistory {
+        /// None = clear all devices
+        key: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +171,24 @@ pub enum ServerMessage {
     ClipboardHistory { items: Vec<ClipboardEntry> },
     Notifications { items: Vec<NotificationItem> },
     UsbStatus { connected: bool, serial: Option<String> },
+    PhoneFsList {
+        req_id: String,
+        path: String,
+        #[serde(default)]
+        query: String,
+    },
+    PhoneFsOp {
+        req_id: String,
+        op: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        new_name: String,
+        #[serde(default)]
+        sources: Vec<String>,
+        #[serde(default)]
+        dest_dir: String,
+    },
     Error { message: String },
 }
 
@@ -172,6 +228,19 @@ pub struct AiModelOption {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiChatTurn {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPromptResult {
     pub id: String,
     pub tool: String,
@@ -189,6 +258,10 @@ pub struct AiPromptResult {
     pub stored_at: String,
     #[serde(default)]
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub turns: Vec<AiChatTurn>,
 }
 
 fn default_clip_kind() -> String {
@@ -241,6 +314,89 @@ pub struct DiskStat {
     pub percent: f32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatterySamplePoint {
+    pub ts: i64,
+    pub pct: u8,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChargeSessionRecord {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub start_pct: u8,
+    pub end_pct: u8,
+    pub duration_min: u32,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WirelessAlertSettings {
+    pub default_threshold: u8,
+    pub warn_10_5: bool,
+    pub notify_full: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WirelessDeviceBattery {
+    #[serde(default)]
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub raw_name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub brand_color: String,
+    pub percent: u8,
+    pub charging: bool,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub asleep: bool,
+    #[serde(default = "default_true")]
+    pub connected: bool,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub millivolts: u32,
+    #[serde(default)]
+    pub health_percent: Option<u8>,
+    #[serde(default)]
+    pub drain_per_hour: Option<f32>,
+    #[serde(default)]
+    pub est_hours_left: Option<f32>,
+    #[serde(default)]
+    pub est_full_hours: Option<f32>,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub hidden: bool,
+    /// -1 = use default, 0 = disabled, 5..=40 = custom %
+    #[serde(default = "default_neg_one")]
+    pub alert_threshold: i16,
+    #[serde(default)]
+    pub history_24h: Vec<BatterySamplePoint>,
+    #[serde(default)]
+    pub history_7d: Vec<BatterySamplePoint>,
+    #[serde(default)]
+    pub history_30d: Vec<BatterySamplePoint>,
+    #[serde(default)]
+    pub charge_sessions: Vec<ChargeSessionRecord>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_neg_one() -> i16 {
+    -1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemStatsPayload {
     pub cpu_name: String,
@@ -263,6 +419,12 @@ pub struct SystemStatsPayload {
     pub net_up_kbps: f32,
     pub ping_ms: Option<f32>,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub wireless_batteries: Vec<WirelessDeviceBattery>,
+    #[serde(default)]
+    pub wireless_alert_settings: WirelessAlertSettings,
+    #[serde(default)]
+    pub wireless_backend: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,4 +448,14 @@ pub struct DiscoveryReply {
 pub struct RemoteFileEntry {
     pub name: String,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneFsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+    pub kind: String,
 }

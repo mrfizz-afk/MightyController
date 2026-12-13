@@ -3,6 +3,7 @@ package dev.onecontroll.phone.net
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -72,6 +73,14 @@ data class AiModelOption(
     val label: String,
     val tool: String,
 )
+data class AiChatTurn(
+    val role: String,
+    val text: String,
+    val summary: String = "",
+    val attachments: List<String> = emptyList(),
+    val durationMs: Long = 0L,
+    val timestamp: String = "",
+)
 data class AiPromptResult(
     val id: String,
     val tool: String,
@@ -85,6 +94,8 @@ data class AiPromptResult(
     val createdAt: String,
     val storedAt: String = "",
     val attachments: List<String> = emptyList(),
+    val conversationId: String? = null,
+    val turns: List<AiChatTurn> = emptyList(),
 )
 data class ClipboardEntry(
     val id: String = "",
@@ -143,6 +154,55 @@ data class DiskStatItem(
     val percent: Float,
 )
 
+data class BatterySamplePoint(
+    val ts: Long,
+    val pct: Int,
+    val charging: Boolean,
+)
+
+data class ChargeSessionRecord(
+    val startTs: Long,
+    val endTs: Long,
+    val startPct: Int,
+    val endPct: Int,
+    val durationMin: Int,
+    val completed: Boolean,
+)
+
+data class WirelessAlertSettings(
+    val defaultThreshold: Int = 20,
+    val warn10And5: Boolean = true,
+    val notifyFull: Boolean = true,
+)
+
+data class WirelessBattery(
+    val key: String = "",
+    val name: String,
+    val rawName: String = name,
+    val kind: String,
+    val via: String = "BT",
+    val brand: String = "",
+    val brandColor: String = "",
+    val percent: Int,
+    val charging: Boolean,
+    val full: Boolean = false,
+    val asleep: Boolean = false,
+    val connected: Boolean = true,
+    val detail: String = "",
+    val millivolts: Int = 0,
+    val healthPercent: Int? = null,
+    val drainPerHour: Float? = null,
+    val estHoursLeft: Float? = null,
+    val estFullHours: Float? = null,
+    val badge: String = "",
+    val hidden: Boolean = false,
+    val alertThreshold: Int = -1,
+    val history24h: List<BatterySamplePoint> = emptyList(),
+    val history7d: List<BatterySamplePoint> = emptyList(),
+    val history30d: List<BatterySamplePoint> = emptyList(),
+    val chargeSessions: List<ChargeSessionRecord> = emptyList(),
+)
+
 data class RemoteAiTracker(
     val id: String,
     val name: String,
@@ -177,6 +237,9 @@ data class SystemStats(
     val netUpKbps: Float = 0f,
     val pingMs: Float? = null,
     val uptimeSecs: Long = 0L,
+    val wirelessBatteries: List<WirelessBattery> = emptyList(),
+    val wirelessAlertSettings: WirelessAlertSettings = WirelessAlertSettings(),
+    val wirelessBackend: String = "Native",
 )
 
 class OneControllClient(private val context: Context) {
@@ -619,6 +682,24 @@ class OneControllClient(private val context: Context) {
                                 val atts = if (attArr != null) {
                                     List(attArr.length()) { j -> attArr.optString(j, "") }.filter { it.isNotBlank() }
                                 } else emptyList()
+                                val turnsArr = p.optJSONArray("turns")
+                                val turns = if (turnsArr != null) {
+                                    List(turnsArr.length()) { j ->
+                                        val t = turnsArr.getJSONObject(j)
+                                        val tAtt = t.optJSONArray("attachments")
+                                        val tAtts = if (tAtt != null) {
+                                            List(tAtt.length()) { k -> tAtt.optString(k, "") }.filter { it.isNotBlank() }
+                                        } else emptyList()
+                                        AiChatTurn(
+                                            role = t.optString("role", "assistant"),
+                                            text = t.optString("text", ""),
+                                            summary = t.optString("summary", ""),
+                                            attachments = tAtts,
+                                            durationMs = t.optLong("duration_ms", 0L),
+                                            timestamp = t.optString("timestamp", ""),
+                                        )
+                                    }
+                                } else emptyList()
                                 AiPromptResult(
                                     id = p.optString("id", "p-$i"),
                                     tool = p.optString("tool", "AI"),
@@ -632,6 +713,8 @@ class OneControllClient(private val context: Context) {
                                     createdAt = p.optString("created_at", ""),
                                     storedAt = p.optString("stored_at", ""),
                                     attachments = atts,
+                                    conversationId = if (p.isNull("conversation_id")) null else p.optString("conversation_id", "").takeIf { it.isNotBlank() },
+                                    turns = turns,
                                 )
                             }
                             _aiPromptResults.value = newPrompts
@@ -704,6 +787,76 @@ class OneControllClient(private val context: Context) {
                                     )
                                 }
                             }
+                            val battList = mutableListOf<WirelessBattery>()
+                            val battArr = json.optJSONArray("wireless_batteries")
+                            fun parseSamples(arr: JSONArray?): List<BatterySamplePoint> {
+                                if (arr == null) return emptyList()
+                                return List(arr.length()) { idx ->
+                                    val s = arr.getJSONObject(idx)
+                                    BatterySamplePoint(
+                                        ts = s.optLong("ts", 0L),
+                                        pct = s.optInt("pct", 0).coerceIn(0, 100),
+                                        charging = s.optBoolean("charging", false),
+                                    )
+                                }
+                            }
+                            if (battArr != null) {
+                                for (i in 0 until battArr.length()) {
+                                    val b = battArr.optJSONObject(i) ?: continue
+                                    val sessArr = b.optJSONArray("charge_sessions")
+                                    val sessions = if (sessArr != null) {
+                                        List(sessArr.length()) { j ->
+                                            val cs = sessArr.getJSONObject(j)
+                                            ChargeSessionRecord(
+                                                startTs = cs.optLong("start_ts", 0L),
+                                                endTs = cs.optLong("end_ts", 0L),
+                                                startPct = cs.optInt("start_pct", 0),
+                                                endPct = cs.optInt("end_pct", 0),
+                                                durationMin = cs.optInt("duration_min", 0),
+                                                completed = cs.optBoolean("completed", false),
+                                            )
+                                        }
+                                    } else emptyList()
+                                    val name = b.optString("name", "Device")
+                                    battList.add(
+                                        WirelessBattery(
+                                            key = b.optString("key", "dev-$i"),
+                                            name = name,
+                                            rawName = b.optString("raw_name", name),
+                                            kind = b.optString("kind", "device"),
+                                            via = b.optString("via", "BT"),
+                                            brand = b.optString("brand", ""),
+                                            brandColor = b.optString("brand_color", ""),
+                                            percent = b.optInt("percent", 0).coerceIn(0, 100),
+                                            charging = b.optBoolean("charging", false),
+                                            full = b.optBoolean("full", false),
+                                            asleep = b.optBoolean("asleep", false),
+                                            connected = b.optBoolean("connected", true),
+                                            detail = b.optString("detail", ""),
+                                            millivolts = b.optInt("millivolts", 0),
+                                            healthPercent = if (b.isNull("health_percent")) null else b.optInt("health_percent"),
+                                            drainPerHour = if (b.isNull("drain_per_hour")) null else b.optDouble("drain_per_hour").toFloat(),
+                                            estHoursLeft = if (b.isNull("est_hours_left")) null else b.optDouble("est_hours_left").toFloat(),
+                                            estFullHours = if (b.isNull("est_full_hours")) null else b.optDouble("est_full_hours").toFloat(),
+                                            badge = b.optString("badge", ""),
+                                            hidden = b.optBoolean("hidden", false),
+                                            alertThreshold = b.optInt("alert_threshold", -1),
+                                            history24h = parseSamples(b.optJSONArray("history_24h")),
+                                            history7d = parseSamples(b.optJSONArray("history_7d")),
+                                            history30d = parseSamples(b.optJSONArray("history_30d")),
+                                            chargeSessions = sessions,
+                                        )
+                                    )
+                                }
+                            }
+                            val alertObj = json.optJSONObject("wireless_alert_settings")
+                            val alertSettings = if (alertObj != null) {
+                                WirelessAlertSettings(
+                                    defaultThreshold = alertObj.optInt("default_threshold", 20),
+                                    warn10And5 = alertObj.optBoolean("warn_10_5", true),
+                                    notifyFull = alertObj.optBoolean("notify_full", true),
+                                )
+                            } else WirelessAlertSettings()
                             _systemStats.value = SystemStats(
                                 cpuName = json.optString("cpu_name", "CPU"),
                                 cpuPercent = json.optDouble("cpu_percent", 0.0).toFloat(),
@@ -725,7 +878,34 @@ class OneControllClient(private val context: Context) {
                                 netUpKbps = json.optDouble("net_up_kbps", 0.0).toFloat(),
                                 pingMs = if (json.isNull("ping_ms")) null else json.optDouble("ping_ms").toFloat(),
                                 uptimeSecs = json.optLong("uptime_secs", 0L),
+                                wirelessBatteries = battList,
+                                wirelessAlertSettings = alertSettings,
+                                wirelessBackend = json.optString("wireless_backend", "Native"),
                             )
+                        }
+                        "phone_fs_list" -> {
+                            val reqId = json.optString("req_id", "")
+                            val path = json.optString("path", "")
+                            val query = json.optString("query", "")
+                            phoneFsExecutor.execute { handlePhoneFsList(reqId, path, query) }
+                        }
+                        "phone_fs_op" -> {
+                            val reqId = json.optString("req_id", "")
+                            val op = json.optString("op", "")
+                            val path = json.optString("path", "")
+                            val newName = json.optString("new_name", "")
+                            val destDir = json.optString("dest_dir", "")
+                            val srcArr = json.optJSONArray("sources")
+                            val sources = buildList {
+                                if (srcArr != null) {
+                                    for (i in 0 until srcArr.length()) {
+                                        add(srcArr.optString(i, ""))
+                                    }
+                                }
+                            }.filter { it.isNotBlank() }
+                            phoneFsExecutor.execute {
+                                handlePhoneFsOp(reqId, op, path, newName, sources, destDir)
+                            }
                         }
                     }
                 }
@@ -857,6 +1037,32 @@ class OneControllClient(private val context: Context) {
         sendJson(JSONObject().put("type", "set_volume").put("level", clamped))
     }
     fun requestVolume() = sendJson(JSONObject().put("type", "request_volume"))
+    fun refreshWirelessBatteries() = sendJson(JSONObject().put("type", "refresh_wireless_batteries"))
+    fun setWirelessDevicePref(
+        key: String,
+        alias: String? = null,
+        hidden: Boolean? = null,
+        alertThreshold: Int? = null,
+    ) {
+        val obj = JSONObject().put("type", "set_wireless_device_pref").put("key", key)
+        if (alias != null) obj.put("alias", alias)
+        if (hidden != null) obj.put("hidden", hidden)
+        if (alertThreshold != null) obj.put("alert_threshold", alertThreshold)
+        sendJson(obj)
+    }
+    fun setWirelessAlertSettings(defaultThreshold: Int, warn10And5: Boolean, notifyFull: Boolean) =
+        sendJson(
+            JSONObject()
+                .put("type", "set_wireless_alert_settings")
+                .put("default_threshold", defaultThreshold)
+                .put("warn_10_5", warn10And5)
+                .put("notify_full", notifyFull)
+        )
+    fun clearWirelessHistory(key: String? = null) {
+        val obj = JSONObject().put("type", "clear_wireless_history")
+        if (key != null) obj.put("key", key)
+        sendJson(obj)
+    }
     fun setupVirtualDisplay() = sendJson(JSONObject().put("type", "setup_virtual_display"))
     fun requestClipboard() = sendJson(JSONObject().put("type", "request_clipboard"))
     fun pushClipboard(text: String) = sendJson(JSONObject().put("type", "set_clipboard").put("text", text))
@@ -980,6 +1186,7 @@ class OneControllClient(private val context: Context) {
         model: String? = null,
         effort: String = "medium",
         attachments: List<String> = emptyList(),
+        replyToId: String? = null,
     ) {
         val obj = JSONObject()
             .put("type", "run_ai_prompt")
@@ -988,6 +1195,7 @@ class OneControllClient(private val context: Context) {
             .put("effort", effort)
         if (!model.isNullOrBlank() && model != "default") obj.put("model", model)
         if (!cwd.isNullOrBlank()) obj.put("cwd", cwd)
+        if (!replyToId.isNullOrBlank()) obj.put("reply_to_id", replyToId)
         if (attachments.isNotEmpty()) {
             val arr = JSONArray()
             attachments.forEach { arr.put(it) }
@@ -995,6 +1203,8 @@ class OneControllClient(private val context: Context) {
         }
         sendJson(obj)
     }
+    fun stopAiPrompt(id: String) =
+        sendJson(JSONObject().put("type", "stop_ai_prompt").put("id", id))
     fun deleteAiPrompt(id: String) =
         sendJson(JSONObject().put("type", "delete_ai_prompt").put("id", id))
     fun clearAiPrompts() =
@@ -1533,6 +1743,320 @@ class OneControllClient(private val context: Context) {
             _toasts.tryEmit("Upload error: ${e.message}")
         } finally {
             _transfer.value = null
+        }
+    }
+
+    // ── PC -> Phone Storage Explorer ───────────────────────────────────────────
+    private val phoneFsExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var lastPhoneFsPath: String = ""
+    @Volatile private var lastPhoneFsQuery: String = ""
+
+    fun hasAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+    }
+
+    fun refreshLastPhoneFs() {
+        if (!_connected.value) return
+        val p = lastPhoneFsPath.ifBlank { phoneStorageRoot().absolutePath }
+        val q = lastPhoneFsQuery
+        phoneFsExecutor.execute {
+            handlePhoneFsList("pfs-resume-${System.currentTimeMillis()}", p, q)
+        }
+    }
+
+    private fun openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val intent = Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.onFailure {
+                runCatching {
+                    val fallback = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallback)
+                }
+            }
+        }
+    }
+
+    private fun phoneStorageRoot(): File =
+        Environment.getExternalStorageDirectory() ?: File("/storage/emulated/0")
+
+    private fun classifyPhoneFileKind(file: File): String {
+        if (file.isDirectory) return "folder"
+        return when (file.extension.lowercase()) {
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "svg" -> "image"
+            "mp4", "mkv", "mov", "avi", "webm", "3gp" -> "video"
+            "mp3", "wav", "flac", "aac", "ogg", "m4a" -> "audio"
+            "pdf", "doc", "docx", "txt", "md", "rtf", "xls", "xlsx", "ppt", "pptx", "csv" -> "doc"
+            "zip", "rar", "7z", "tar", "gz", "apk" -> "archive"
+            "kt", "java", "rs", "py", "js", "ts", "json", "xml", "html", "css", "sh", "toml", "yaml", "yml" -> "code"
+            else -> "file"
+        }
+    }
+
+    private fun handlePhoneFsList(reqId: String, rawPath: String, query: String) {
+        val root = phoneStorageRoot()
+        val target = if (rawPath.isBlank()) root else File(rawPath)
+        val dir = if (target.exists() && target.isDirectory) target else root
+        lastPhoneFsPath = dir.absolutePath
+        lastPhoneFsQuery = query
+        val hasPerm = hasAllFilesAccess()
+        val q = query.trim().lowercase()
+
+        val rawList = runCatching { dir.listFiles()?.toList() }.getOrNull()
+        val entriesArr = JSONArray()
+        val seenPaths = HashSet<String>()
+        if (rawList != null) {
+            val filtered = rawList
+                .filter { f -> q.isEmpty() || f.name.lowercase().contains(q) }
+                .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+                .take(300)
+            for (f in filtered) {
+                seenPaths.add(f.absolutePath)
+                entriesArr.put(
+                    JSONObject()
+                        .put("name", f.name)
+                        .put("path", f.absolutePath)
+                        .put("is_dir", f.isDirectory)
+                        .put("size_bytes", if (f.isDirectory) 0L else f.length())
+                        .put("modified_ms", f.lastModified())
+                        .put("kind", classifyPhoneFileKind(f))
+                )
+            }
+        }
+
+        // MediaStore fallback when All Files Access isn't granted yet (Android 11+ scoped storage hides non-owned files from listFiles())
+        if (!hasPerm && entriesArr.length() < 300) {
+            runCatching {
+                val prefix = dir.absolutePath.trimEnd('/') + "/"
+                val proj = arrayOf(
+                    MediaStore.Files.FileColumns.DATA,
+                    MediaStore.Files.FileColumns.DISPLAY_NAME,
+                    MediaStore.Files.FileColumns.SIZE,
+                    MediaStore.Files.FileColumns.DATE_MODIFIED
+                )
+                context.contentResolver.query(
+                    MediaStore.Files.getContentUri("external"),
+                    proj,
+                    "${MediaStore.Files.FileColumns.DATA} LIKE ?",
+                    arrayOf("$prefix%"),
+                    "${MediaStore.Files.FileColumns.DISPLAY_NAME} ASC"
+                )?.use { cur ->
+                    val dataIdx = cur.getColumnIndex(MediaStore.Files.FileColumns.DATA)
+                    val nameIdx = cur.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                    val sizeIdx = cur.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                    val modIdx = cur.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                    while (cur.moveToNext() && entriesArr.length() < 300) {
+                        val filePath = if (dataIdx >= 0) cur.getString(dataIdx) else continue
+                        if (filePath.isNullOrBlank() || !filePath.startsWith(prefix)) continue
+                        val rel = filePath.removePrefix(prefix)
+                        if (rel.contains('/')) continue // direct children only
+                        if (!seenPaths.add(filePath)) continue
+                        val name = (if (nameIdx >= 0) cur.getString(nameIdx) else null) ?: rel
+                        if (q.isNotEmpty() && !name.lowercase().contains(q)) continue
+                        val size = if (sizeIdx >= 0) cur.getLong(sizeIdx) else 0L
+                        val modMs = if (modIdx >= 0) cur.getLong(modIdx) * 1000L else 0L
+                        val f = File(filePath)
+                        entriesArr.put(
+                            JSONObject()
+                                .put("name", name)
+                                .put("path", filePath)
+                                .put("is_dir", false)
+                                .put("size_bytes", size)
+                                .put("modified_ms", modMs)
+                                .put("kind", classifyPhoneFileKind(f))
+                        )
+                    }
+                }
+            }
+        }
+
+        val rootPath = root.absolutePath
+        val parentPath = if (dir.absolutePath == rootPath || dir.parentFile == null) {
+            null
+        } else {
+            dir.parentFile?.absolutePath
+        }
+
+        val errMsg = when {
+            !hasPerm -> "All Files Access not granted on phone — tap 'Grant Access on Phone' to view all files"
+            rawList == null -> "Cannot read this folder"
+            else -> null
+        }
+
+        val reply = JSONObject()
+            .put("type", "phone_fs_list_result")
+            .put("req_id", reqId)
+            .put("path", dir.absolutePath)
+            .put("parent", parentPath ?: JSONObject.NULL)
+            .put("entries", entriesArr)
+            .put("permission_needed", !hasPerm)
+            .put("error", errMsg ?: JSONObject.NULL)
+        sendJson(reply)
+    }
+
+    private fun uniqueChild(destDir: File, baseName: String): File {
+        var candidate = File(destDir, baseName)
+        if (!candidate.exists()) return candidate
+        val dot = baseName.lastIndexOf('.')
+        val stem = if (dot > 0) baseName.substring(0, dot) else baseName
+        val ext = if (dot > 0) baseName.substring(dot) else ""
+        var n = 1
+        while (candidate.exists()) {
+            candidate = File(destDir, "$stem ($n)$ext")
+            n++
+        }
+        return candidate
+    }
+
+    private fun handlePhoneFsOp(
+        reqId: String,
+        op: String,
+        path: String,
+        newName: String,
+        sources: List<String>,
+        destDir: String,
+    ) {
+        fun sendResult(ok: Boolean, msg: String) {
+            sendJson(
+                JSONObject()
+                    .put("type", "phone_fs_op_result")
+                    .put("req_id", reqId)
+                    .put("ok", ok)
+                    .put("message", msg)
+            )
+        }
+
+        try {
+            when (op) {
+                "request_permission" -> {
+                    openAllFilesAccessSettings()
+                    sendResult(false, "Opened All Files Access settings on phone — enable the toggle, then click Refresh")
+                }
+                "mkdir" -> {
+                    val parent = File(if (destDir.isNotBlank()) destDir else path)
+                    val clean = newName.trim().replace("/", "_").replace("\\", "_")
+                    if (clean.isEmpty()) return sendResult(false, "Folder name cannot be empty")
+                    val created = File(parent, clean).mkdirs()
+                    if (created) sendResult(true, "Created folder '$clean'")
+                    else sendResult(false, "Could not create folder '$clean' (check All Files Access)")
+                }
+                "rename" -> {
+                    val src = File(path)
+                    val clean = newName.trim().replace("/", "_").replace("\\", "_")
+                    if (!src.exists()) return sendResult(false, "Item not found")
+                    if (clean.isEmpty()) return sendResult(false, "New name cannot be empty")
+                    val dst = File(src.parentFile, clean)
+                    if (src.renameTo(dst)) sendResult(true, "Renamed to '$clean'")
+                    else sendResult(false, "Rename failed (check All Files Access)")
+                }
+                "delete" -> {
+                    val targets = if (sources.isNotEmpty()) sources else listOf(path).filter { it.isNotBlank() }
+                    var deleted = 0
+                    for (p in targets) {
+                        val f = File(p)
+                        if (f.exists() && f.deleteRecursively()) deleted++
+                    }
+                    if (deleted > 0) sendResult(true, "Deleted $deleted item(s)")
+                    else sendResult(false, "Delete failed (check All Files Access)")
+                }
+                "copy", "move" -> {
+                    val dstDirFile = File(destDir)
+                    if (!dstDirFile.exists() || !dstDirFile.isDirectory) {
+                        return sendResult(false, "Destination folder not found")
+                    }
+                    val targets = if (sources.isNotEmpty()) sources else listOf(path).filter { it.isNotBlank() }
+                    var count = 0
+                    for (p in targets) {
+                        val src = File(p)
+                        if (!src.exists()) continue
+                        val dst = uniqueChild(dstDirFile, src.name)
+                        if (op == "move") {
+                            if (src.renameTo(dst)) {
+                                count++
+                            } else {
+                                src.copyRecursively(dst, overwrite = true)
+                                src.deleteRecursively()
+                                count++
+                            }
+                        } else {
+                            src.copyRecursively(dst, overwrite = true)
+                            count++
+                        }
+                    }
+                    val verb = if (op == "move") "Moved" else "Copied"
+                    if (count > 0) sendResult(true, "$verb $count item(s)")
+                    else sendResult(false, "$verb failed (check All Files Access)")
+                }
+                "upload_to_pc" -> {
+                    val src = File(path)
+                    if (!src.exists() || !src.isFile) return sendResult(false, "File not found on phone")
+                    val reqBody = object : RequestBody() {
+                        override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+                        override fun contentLength(): Long = src.length()
+                        override fun writeTo(sink: BufferedSink) {
+                            src.inputStream().use { input ->
+                                val buf = ByteArray(64 * 1024)
+                                var n: Int
+                                while (input.read(buf).also { n = it } != -1) {
+                                    sink.write(buf, 0, n)
+                                }
+                            }
+                        }
+                    }
+                    val multipart = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("file", src.name, reqBody)
+                        .build()
+                    val req = Request.Builder()
+                        .url("http://$currentIp:$currentPort/api/files")
+                        .header("x-onecontroll-token", currentToken)
+                        .post(multipart)
+                        .build()
+                    http.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            sendResult(true, "Saved '${src.name}' to PC downloads")
+                        } else {
+                            sendResult(false, "PC upload failed (HTTP ${resp.code})")
+                        }
+                    }
+                }
+                "download_from_pc" -> {
+                    val dstDirFile = File(if (destDir.isNotBlank()) destDir else phoneStorageRoot().absolutePath)
+                    dstDirFile.mkdirs()
+                    val fileName = newName.ifBlank { File(path.replace('\\', '/')).name.ifBlank { "file_from_pc" } }
+                    val dst = uniqueChild(dstDirFile, fileName)
+                    val req = Request.Builder()
+                        .url("http://$currentIp:$currentPort/api/fs/download?path=${Uri.encode(path)}")
+                        .header("x-onecontroll-token", currentToken)
+                        .get()
+                        .build()
+                    http.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            return sendResult(false, "PC download failed (HTTP ${resp.code})")
+                        }
+                        val body = resp.body ?: return sendResult(false, "Empty file from PC")
+                        FileOutputStream(dst).use { out ->
+                            body.byteStream().use { input ->
+                                input.copyTo(out, bufferSize = 64 * 1024)
+                            }
+                        }
+                        sendResult(true, "Sent '${dst.name}' to phone")
+                    }
+                }
+                else -> sendResult(false, "Unknown phone FS op: $op")
+            }
+        } catch (e: Exception) {
+            sendResult(false, "Phone FS error: ${e.message ?: "failed"}")
         }
     }
 }

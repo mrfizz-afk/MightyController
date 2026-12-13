@@ -1,0 +1,422 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { SurfacePanel, ActionButton, TextField, StatusPill } from "../components.slint";
+
+component ControlChip inherits Rectangle {
+    in property <string> label;
+    in property <string> variant: "secondary"; // "primary" | "secondary" | "danger"
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.42;
+    background: !root.enabled ? Theme.bg-elevated :
+        (root.variant == "primary" ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
+        (root.variant == "danger" ? (ta.has-hover ? #451C21 : Theme.danger-bg) :
+        (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated)));
+    border-width: root.variant == "primary" ? 0px : 1px;
+    border-color: root.variant == "danger" ? Theme.danger-border : Theme.border-subtle;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.variant == "primary" ? Theme.text-on-accent :
+                   (root.variant == "danger" ? Theme.danger : Theme.text-primary);
+        }
+    }
+}
+
+export component PhoneMirrorView inherits ScrollView {
+    in property <bool> mirror-active: false;
+    in property <string> mirror-serial: "";
+    in property <string> mirror-status: "No ADB phone detected";
+    in property <image> mirror-frame;
+
+    in-out property <string> adb-ip-input: "";
+    in-out property <string> phone-text-input: "";
+
+    // Pointer drag state for click vs swipe
+    property <float> press-nx: 0.0;
+    property <float> press-ny: 0.0;
+
+    callback toggle-mirror();
+    callback refresh-adb();
+    callback connect-wireless-adb(string);
+    callback phone-tap(float, float);
+    callback phone-swipe(float, float, float, float);
+    callback phone-key(int);
+    callback phone-send-text(string);
+    callback phone-paste-clipboard();
+    callback phone-screenshot();
+    callback phone-install-apk();
+    callback phone-rotate();
+    callback phone-notifications();
+    callback launch-scrcpy();
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        // Header
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: Theme.space-md;
+
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Phone Mirror & Control";
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xl;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "View and control your Android phone directly from your PC — click to tap, drag to swipe, type, or install APKs.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    StatusPill {
+                        label: root.mirror-active ? "Mirroring Live" : (root.mirror-serial != "" ? root.mirror-serial : "No ADB");
+                        active: root.mirror-active;
+                        warning: !root.mirror-active && root.mirror-serial == "";
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        label: root.mirror-active ? "Stop Mirror" : "Start Mirror";
+                        variant: root.mirror-active ? "danger" : "primary";
+                        clicked => { root.toggle-mirror(); }
+                    }
+                }
+            }
+        }
+
+        // Main 2-column workspace: Phone Frame (left) + Control Dock (right)
+        HorizontalLayout {
+            spacing: Theme.space-lg;
+            alignment: stretch;
+
+            // Left: Interactive Phone Bezel Canvas
+            SurfacePanel {
+                width: 310px;
+
+                VerticalLayout {
+                    padding: Theme.space-md;
+                    spacing: Theme.space-sm;
+                    alignment: center;
+
+                    // Phone Screen Viewport (click to tap, drag to swipe)
+                    Rectangle {
+                        width: 278px;
+                        height: 520px;
+                        border-radius: 18px;
+                        background: Theme.bg-canvas;
+                        border-width: 2px;
+                        border-color: root.mirror-active ? Theme.accent-border : Theme.border-strong;
+                        clip: true;
+
+                        if root.mirror-active : Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.mirror-frame;
+                            image-fit: contain;
+                        }
+
+                        if !root.mirror-active : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            padding: 20px;
+
+                            Text {
+                                text: "Phone Screen Preview";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-md;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.mirror-status;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        screen-ta := TouchArea {
+                            enabled: root.mirror-active;
+                            mouse-cursor: pointer;
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down) {
+                                    root.press-nx = self.mouse-x / max(1px, self.width);
+                                    root.press-ny = self.mouse-y / max(1px, self.height);
+                                } else if (ev.kind == PointerEventKind.up) {
+                                    let rx = self.mouse-x / max(1px, self.width);
+                                    let ry = self.mouse-y / max(1px, self.height);
+                                    let dx = abs(rx - root.press-nx);
+                                    let dy = abs(ry - root.press-ny);
+                                    if (dx + dy > 0.035) {
+                                        root.phone-swipe(root.press-nx, root.press-ny, rx, ry);
+                                    } else {
+                                        root.phone-tap(rx, ry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Android System Navigation Bar
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+
+                        ControlChip {
+                            label: "Back";
+                            enabled: root.mirror-serial != "";
+                            horizontal-stretch: 1;
+                            clicked => { root.phone-key(4); }
+                        }
+                        ControlChip {
+                            label: "Home";
+                            enabled: root.mirror-serial != "";
+                            horizontal-stretch: 1;
+                            clicked => { root.phone-key(3); }
+                        }
+                        ControlChip {
+                            label: "Recents";
+                            enabled: root.mirror-serial != "";
+                            horizontal-stretch: 1;
+                            clicked => { root.phone-key(187); }
+                        }
+                    }
+                }
+            }
+
+            // Right: Control Dock
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: Theme.space-md;
+                alignment: start;
+
+                // Connection & Wireless ADB Panel
+                SurfacePanel {
+                    VerticalLayout {
+                        padding: Theme.space-lg;
+                        spacing: Theme.space-md;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: "ADB Device Connection";
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-md;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.mirror-status;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    overflow: elide;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                ControlChip {
+                                    label: "Refresh ADB";
+                                    clicked => { root.refresh-adb(); }
+                                }
+                                ControlChip {
+                                    label: "60fps scrcpy";
+                                    enabled: root.mirror-serial != "";
+                                    clicked => { root.launch-scrcpy(); }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            TextField {
+                                text <=> root.adb-ip-input;
+                                placeholder: "Wireless ADB IP:port (e.g. 192.168.1.128:5555)";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: "Connect";
+                                variant: "secondary";
+                                enabled: root.adb-ip-input != "";
+                                clicked => { root.connect-wireless-adb(root.adb-ip-input); }
+                            }
+                        }
+                    }
+                }
+
+                // Keyboard & Clipboard Injection
+                SurfacePanel {
+                    VerticalLayout {
+                        padding: Theme.space-lg;
+                        spacing: Theme.space-md;
+
+                        Text {
+                            text: "Type & Paste to Phone";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-md;
+                            font-weight: 600;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            TextField {
+                                text <=> root.phone-text-input;
+                                placeholder: "Type text to send to focused phone input...";
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                label: "Send";
+                                variant: "primary";
+                                enabled: root.mirror-serial != "" && root.phone-text-input != "";
+                                clicked => {
+                                    root.phone-send-text(root.phone-text-input);
+                                    root.phone-text-input = "";
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ControlChip {
+                                label: "Enter";
+                                enabled: root.mirror-serial != "";
+                                clicked => { root.phone-key(66); }
+                            }
+                            ControlChip {
+                                label: "Backspace";
+                                enabled: root.mirror-serial != "";
+                                clicked => { root.phone-key(67); }
+                            }
+                            ControlChip {
+                                label: "Paste PC Clipboard";
+                                variant: "primary";
+                                enabled: root.mirror-serial != "";
+                                clicked => { root.phone-paste-clipboard(); }
+                            }
+                        }
+                    }
+                }
+
+                // Hardware Controls & Power Actions
+                SurfacePanel {
+                    VerticalLayout {
+                        padding: Theme.space-lg;
+                        spacing: Theme.space-md;
+
+                        Text {
+                            text: "Phone Controls & Quick Actions";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-md;
+                            font-weight: 600;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ControlChip {
+                                label: "Power / Wake";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-key(26); }
+                            }
+                            ControlChip {
+                                label: "Vol -";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-key(25); }
+                            }
+                            ControlChip {
+                                label: "Vol +";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-key(24); }
+                            }
+                            ControlChip {
+                                label: "Play / Pause";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-key(85); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ControlChip {
+                                label: "Scroll Up";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-swipe(0.5, 0.35, 0.5, 0.72); }
+                            }
+                            ControlChip {
+                                label: "Scroll Down";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-swipe(0.5, 0.72, 0.5, 0.35); }
+                            }
+                            ControlChip {
+                                label: "Rotate";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-rotate(); }
+                            }
+                            ControlChip {
+                                label: "Notifications";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-notifications(); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                label: "Screenshot to PC";
+                                variant: "secondary";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-screenshot(); }
+                            }
+                            ActionButton {
+                                label: "Install APK on Phone";
+                                variant: "primary";
+                                enabled: root.mirror-serial != "";
+                                horizontal-stretch: 1;
+                                clicked => { root.phone-install-apk(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

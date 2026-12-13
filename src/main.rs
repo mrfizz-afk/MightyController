@@ -12,6 +12,7 @@ mod files_api;
 mod input;
 mod media;
 mod pairing;
+mod phone_mirror;
 mod protocol;
 mod screen;
 mod server;
@@ -19,11 +20,12 @@ mod stats;
 mod usb_watchdog;
 mod vcam;
 mod vdisplay;
+mod wireless_battery;
 
 use config::{AppConfig, SavedCommand};
 use media::MediaReceiver;
 use screen::ScreenStreamer;
-use server::HostState;
+use server::{HostState, PhoneFsState};
 use stats::StatsMonitor;
 use slint::{Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::error::Error;
@@ -104,6 +106,47 @@ fn sync_ui(ui: &AppWindow, state: &Arc<HostState>) {
         .collect();
     ui.set_transfers(ModelRc::new(VecModel::from(transfer_items)));
 
+    let pfs = state.phone_fs.lock().unwrap().clone();
+    ui.set_phone_current_path(SharedString::from(if pfs.current_path.is_empty() {
+        "/storage/emulated/0"
+    } else {
+        pfs.current_path.as_str()
+    }));
+    ui.set_phone_can_go_up(pfs.parent_path.is_some());
+    ui.set_phone_permission_needed(pfs.permission_needed);
+    ui.set_phone_fs_status(SharedString::from(pfs.status.as_str()));
+    let clip_label = if pfs.clipboard_paths.is_empty() {
+        String::new()
+    } else {
+        let mode = if pfs.clipboard_mode == "move" {
+            "Move"
+        } else {
+            "Copy"
+        };
+        let first_name = pfs.clipboard_paths[0]
+            .rsplit('/')
+            .next()
+            .unwrap_or("item");
+        format!("Ready to {}: {}", mode, first_name)
+    };
+    ui.set_phone_clipboard_label(SharedString::from(clip_label.as_str()));
+    let phone_file_items: Vec<PhoneFileItem> = pfs
+        .entries
+        .iter()
+        .map(|e| PhoneFileItem {
+            name: SharedString::from(e.name.as_str()),
+            path: SharedString::from(e.path.as_str()),
+            is_dir: e.is_dir,
+            size_label: SharedString::from(if e.is_dir {
+                String::new()
+            } else {
+                HostState::format_bytes(e.size_bytes)
+            }),
+            kind: SharedString::from(e.kind.as_str()),
+        })
+        .collect();
+    ui.set_phone_files(ModelRc::new(VecModel::from(phone_file_items)));
+
     let command_items: Vec<CustomCommandItem> = cfg
         .commands
         .iter()
@@ -172,11 +215,59 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         });
 
+    let ui_weak_for_mirror = ui.as_weak();
+    let mirror_frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync> =
+        Arc::new(move |w, h, rgb| {
+            let ui_weak = ui_weak_for_mirror.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+                    let dst = buf.make_mut_bytes();
+                    if dst.len() == rgb.len() {
+                        dst.copy_from_slice(&rgb);
+                        ui.set_mirror_frame(Image::from_rgb8(buf));
+                    }
+                }
+            });
+        });
+
+    let ui_weak_for_mirror_status = ui.as_weak();
+    let mirror_slot: Arc<Mutex<Option<Arc<phone_mirror::PhoneMirrorController>>>> =
+        Arc::new(Mutex::new(None));
+    let mirror_slot_for_notify = mirror_slot.clone();
+    let mirror_ui_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let ui_weak = ui_weak_for_mirror_status.clone();
+        let slot = mirror_slot_for_notify.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let (Some(ui), Some(m)) = (ui_weak.upgrade(), slot.lock().unwrap().clone()) {
+                ui.set_mirror_active(m.active.load(Ordering::Relaxed));
+                ui.set_mirror_serial(SharedString::from(m.serial.lock().unwrap().as_str()));
+                ui.set_mirror_status(SharedString::from(m.status.lock().unwrap().as_str()));
+            }
+        });
+    });
+    let mirror = Arc::new(phone_mirror::PhoneMirrorController::new(
+        mirror_frame_notify,
+        mirror_ui_notify.clone(),
+    ));
+    *mirror_slot.lock().unwrap() = Some(mirror.clone());
+    (mirror_ui_notify)();
+
     let ai_mgr = Arc::new(ai_trackers::AiTrackerManager::new(cfg.ai_trackers.clone()));
     let ai_coding_mgr = Arc::new(ai_coding::AiCodingManager::new());
     let usb_wd = Arc::new(usb_watchdog::UsbWatchdog::new());
     let (clip_hist_tx, _) = tokio::sync::watch::channel(Vec::new());
     let (notif_tx, _) = tokio::sync::watch::channel(Vec::new());
+    let (phone_fs_tx, _) = broadcast::channel(32);
+
+    let state_slot_for_batt = state_slot.clone();
+    let on_battery_alert: Arc<dyn Fn(String, String) + Send + Sync> =
+        Arc::new(move |title, body| {
+            if let Some(st) = state_slot_for_batt.lock().unwrap().clone() {
+                st.log_activity("Battery", format!("{}: {}", title, body));
+                st.push_notification("PC", "Wireless Battery".into(), title, body);
+            }
+        });
 
     let state = Arc::new(HostState {
         pc_name: pairing::detect_pc_name(),
@@ -188,7 +279,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         activity: Mutex::new(Vec::new()),
         screen: screen_streamer,
         media: MediaReceiver::new(camera_preview_notify),
-        stats: StatsMonitor::new(),
+        stats: StatsMonitor::new(on_battery_alert),
         ai_trackers: ai_mgr,
         ai_coding: ai_coding_mgr,
         usb_watchdog: usb_wd,
@@ -199,6 +290,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         vdisplay: vdisplay::VirtualDisplayManager::new(),
         desktop2_isolated_input: AtomicBool::new(true),
         clipboard_tx,
+        phone_fs: Mutex::new(PhoneFsState {
+            current_path: "/storage/emulated/0".into(),
+            status: "Connect a phone to browse phone storage".into(),
+            ..Default::default()
+        }),
+        phone_fs_tx,
         server_running: AtomicBool::new(false),
         ui_notify,
     });
@@ -505,6 +602,252 @@ fn main() -> Result<(), Box<dyn Error>> {
             if let Some(ui) = ui_weak.upgrade() {
                 sync_ui(&ui, &st);
             }
+        });
+    }
+
+    // ── Phone Storage Explorer callbacks ──
+    {
+        let st = state.clone();
+        ui.on_phone_fs_open(move |path| {
+            st.request_phone_fs_list(path.to_string(), String::new());
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_up(move || {
+            let parent = st.phone_fs.lock().unwrap().parent_path.clone();
+            if let Some(p) = parent {
+                st.request_phone_fs_list(p, String::new());
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_refresh(move || {
+            let (cur, q) = {
+                let fs = st.phone_fs.lock().unwrap();
+                (fs.current_path.clone(), fs.query.clone())
+            };
+            st.request_phone_fs_list(cur, q);
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_search(move |query| {
+            let cur = st.phone_fs.lock().unwrap().current_path.clone();
+            st.request_phone_fs_list(cur, query.to_string());
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_mkdir(move |folder_name| {
+            let cur = st.phone_fs.lock().unwrap().current_path.clone();
+            st.request_phone_fs_op("mkdir", String::new(), folder_name.to_string(), Vec::new(), cur);
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_rename(move |path, new_name| {
+            st.request_phone_fs_op("rename", path.to_string(), new_name.to_string(), Vec::new(), String::new());
+        });
+    }
+    {
+        let st = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_phone_fs_copy(move |path, _name| {
+            {
+                let mut fs = st.phone_fs.lock().unwrap();
+                fs.clipboard_mode = "copy".into();
+                fs.clipboard_paths = vec![path.to_string()];
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_phone_fs_move(move |path, _name| {
+            {
+                let mut fs = st.phone_fs.lock().unwrap();
+                fs.clipboard_mode = "move".into();
+                fs.clipboard_paths = vec![path.to_string()];
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_paste(move || {
+            let (mode, sources, dest) = {
+                let mut fs = st.phone_fs.lock().unwrap();
+                let m = fs.clipboard_mode.clone();
+                let s = fs.clipboard_paths.clone();
+                let d = fs.current_path.clone();
+                if m == "move" {
+                    fs.clipboard_mode.clear();
+                    fs.clipboard_paths.clear();
+                }
+                (m, s, d)
+            };
+            if !sources.is_empty() && (mode == "copy" || mode == "move") {
+                st.request_phone_fs_op(&mode, String::new(), String::new(), sources, dest);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_phone_fs_clear_clipboard(move || {
+            {
+                let mut fs = st.phone_fs.lock().unwrap();
+                fs.clipboard_mode.clear();
+                fs.clipboard_paths.clear();
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_delete(move |path| {
+            st.request_phone_fs_op("delete", path.to_string(), String::new(), vec![path.to_string()], String::new());
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_download(move |path| {
+            st.request_phone_fs_op("upload_to_pc", path.to_string(), String::new(), Vec::new(), String::new());
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_request_permission(move || {
+            st.request_phone_fs_op("request_permission", String::new(), String::new(), Vec::new(), String::new());
+        });
+    }
+
+    // ── Phone Mirror & Control callbacks ──
+    {
+        let m = mirror.clone();
+        ui.on_toggle_mirror(move || {
+            if m.active.load(Ordering::Relaxed) {
+                m.stop();
+            } else {
+                m.start();
+            }
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_refresh_adb(move || {
+            let _ = m.refresh_devices();
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_connect_wireless_adb(move |addr| {
+            m.connect_wireless_adb(addr.as_str());
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_tap(move |nx, ny| {
+            m.tap_normalized(nx, ny);
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_swipe(move |x1, y1, x2, y2| {
+            m.swipe_normalized(x1, y1, x2, y2, 220);
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_key(move |code| {
+            m.send_keyevent(code);
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_send_text(move |txt| {
+            m.send_text(txt.as_str());
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_paste_clipboard(move || {
+            if let Ok(clip) = input::read_clipboard_text() {
+                m.send_text(&clip);
+            }
+        });
+    }
+    {
+        let m = mirror.clone();
+        let st = state.clone();
+        ui.on_phone_screenshot(move || {
+            let dir = st.config.lock().unwrap().download_dir.clone();
+            m.screenshot_to_pc(&dir);
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_install_apk(move || {
+            m.install_apk_dialog();
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_rotate(move || {
+            m.toggle_rotation();
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_phone_notifications(move || {
+            m.expand_notifications();
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_launch_scrcpy(move || {
+            m.launch_scrcpy();
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_phone_fs_send_pc_file(move || {
+            let st_bg = st.clone();
+            std::thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Select a PC file to send to phone'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dlg.FileName
+}
+"#;
+                if let Ok(out) = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-STA", "-Command", ps])
+                    .creation_flags(0x0800_0000)
+                    .output()
+                {
+                    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !picked.is_empty() {
+                        let dest_dir = st_bg.phone_fs.lock().unwrap().current_path.clone();
+                        let fname = std::path::Path::new(&picked)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".into());
+                        st_bg.request_phone_fs_op("download_from_pc", picked, fname, Vec::new(), dest_dir);
+                    }
+                }
+            });
         });
     }
 

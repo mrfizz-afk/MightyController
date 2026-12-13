@@ -25,11 +25,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -42,10 +46,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.onecontroll.phone.net.BatterySamplePoint
+import dev.onecontroll.phone.net.ChargeSessionRecord
 import dev.onecontroll.phone.net.DiskStatItem
 import dev.onecontroll.phone.net.OneControllClient
 import dev.onecontroll.phone.net.RemoteAiTracker
 import dev.onecontroll.phone.net.SystemStats
+import dev.onecontroll.phone.net.WirelessAlertSettings
+import dev.onecontroll.phone.net.WirelessBattery
 import dev.onecontroll.phone.theme.OneColors
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -85,6 +93,7 @@ private data class CustomProgressGoal(
 private val DefaultWidgetOrder = listOf(
     "clock",
     "ai_credits",
+    "wireless_charges",
     "custom_progress",
     "cpu",
     "gpu",
@@ -99,6 +108,7 @@ private val DefaultWidgetOrder = listOf(
 private fun widgetDisplayName(id: String): String = when (id) {
     "clock" -> "Desk Clock & Uptime"
     "ai_credits" -> "AI Credits & Tokens"
+    "wireless_charges" -> "Wireless Charges"
     "custom_progress" -> "Progress Trackers"
     "cpu" -> "CPU Load"
     "gpu" -> "GPU Load"
@@ -246,6 +256,7 @@ fun StatsScreen(
             mapOf(
                 "clock" to prefs.getBoolean("show_clock", true),
                 "ai_credits" to prefs.getBoolean("show_ai_credits", true),
+                "wireless_charges" to prefs.getBoolean("show_wireless_charges", true),
                 "custom_progress" to prefs.getBoolean("show_custom_progress", true),
                 "cpu" to prefs.getBoolean("show_cpu", true),
                 "ram" to prefs.getBoolean("show_ram", true),
@@ -268,6 +279,36 @@ fun StatsScreen(
             DefaultWidgetOrder
         }
         mutableStateOf(merged)
+    }
+
+    // Live-sync when settings are changed from the top-right Settings menu
+    DisposableEffect(prefs) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
+            accentId = p.getString("accent_id", "teal") ?: "teal"
+            useRingStyle = p.getBoolean("use_ring_style", false)
+            compactMode = p.getBoolean("compact_mode", false)
+            intervalMs = p.getLong("interval_ms", 1000L)
+            visibleMap = mapOf(
+                "clock" to p.getBoolean("show_clock", true),
+                "ai_credits" to p.getBoolean("show_ai_credits", true),
+                "wireless_charges" to p.getBoolean("show_wireless_charges", true),
+                "custom_progress" to p.getBoolean("show_custom_progress", true),
+                "cpu" to p.getBoolean("show_cpu", true),
+                "ram" to p.getBoolean("show_ram", true),
+                "gpu" to p.getBoolean("show_gpu", true),
+                "vram" to p.getBoolean("show_vram", true),
+                "network" to p.getBoolean("show_net", true),
+                "disks" to p.getBoolean("show_disk", true),
+                "temps" to p.getBoolean("show_temp", true),
+                "focus" to p.getBoolean("show_focus", false),
+            )
+            val saved = p.getString("widget_order", null)?.split(",")?.filter { it in DefaultWidgetOrder }
+            if (!saved.isNullOrEmpty()) {
+                widgetOrder = saved + DefaultWidgetOrder.filterNot { it in saved }
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
     // AI Credits & Custom Progress Trackers
@@ -409,36 +450,47 @@ fun StatsScreen(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(cardSpacing)
     ) {
-        // Header + Customize Studio + Landscape Dock CTA (48dp touch targets)
+        // Compact Telemetry Header (44dp touch targets)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f)) {
-                Text("Stats & Telemetry", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-                Text(
-                    if (connected) "Live PC telemetry · ${intervalMs / 1000.0}s" else "Offline · Local widgets active",
-                    fontSize = 12.sp,
-                    color = OneColors.TextSecondary
-                )
+                Text("Stats", fontSize = 21.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (connected) OneColors.Success else OneColors.Warning)
+                    )
+                    Text(
+                        if (connected) "Live · ${intervalMs / 1000.0}s" else "Offline · Local widgets",
+                        fontSize = 12.sp,
+                        color = OneColors.TextSecondary
+                    )
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalIconButton(
                     onClick = { showCustomizeSheet = true },
-                    modifier = Modifier.size(48.dp),
+                    modifier = Modifier.size(44.dp),
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = OneColors.SurfaceHigh,
                         contentColor = accentColor
                     )
                 ) {
-                    Icon(Icons.Outlined.Tune, contentDescription = "Customize Stats")
+                    Icon(Icons.Outlined.Tune, contentDescription = "Customize Stats", modifier = Modifier.size(20.dp))
                 }
                 Button(
                     onClick = { onToggleFullscreen(true) },
                     shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                    modifier = Modifier.height(48.dp),
+                    contentPadding = PaddingValues(horizontal = 15.dp, vertical = 0.dp),
+                    modifier = Modifier.height(44.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = OneColors.TextOnAccent)
                 ) {
                     Icon(Icons.Outlined.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -448,39 +500,64 @@ fun StatsScreen(
             }
         }
 
-        // If Ring Style is chosen, render enabled core hardware gauges in a crisp 2-column ring grid
-        val ringHardwareIds = setOf("cpu", "gpu", "ram", "vram")
-        var ringsRendered = false
+        // Core Hardware Vitals (CPU, GPU, RAM, VRAM) rendered as a cohesive 2x2 Matrix in BOTH Bar and Ring styles
+        val hardwareIds = setOf("cpu", "gpu", "ram", "vram")
+        var hardwareRendered = false
 
         widgetOrder.forEach { id ->
             if (visibleMap[id] != true) return@forEach
 
-            if (useRingStyle && id in ringHardwareIds) {
-                if (!ringsRendered) {
-                    ringsRendered = true
-                    val enabledRings = widgetOrder.filter { it in ringHardwareIds && visibleMap[it] == true }
-                    val ringMetrics = enabledRings.map { rid ->
+            if (id in hardwareIds) {
+                if (!hardwareRendered) {
+                    hardwareRendered = true
+                    val enabledHw = widgetOrder.filter { it in hardwareIds && visibleMap[it] == true }
+                    val hwMetrics = enabledHw.map { rid ->
                         when (rid) {
-                            "cpu" -> PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load")
-                            "gpu" -> PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load")
-                            "ram" -> PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb))
-                            else -> PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M")
+                            "cpu" -> PieMetric(
+                                label = "CPU",
+                                percent = stats.cpuPercent,
+                                sublabel = stats.cpuTempC?.let { "${it.toInt()}°C" } ?: stats.cpuName.replace("(R)", "").replace("(TM)", "").trim()
+                            )
+                            "gpu" -> PieMetric(
+                                label = "GPU",
+                                percent = stats.gpuPercent,
+                                sublabel = stats.gpuTempC?.let { "${it.toInt()}°C" } ?: stats.gpuName
+                            )
+                            "ram" -> PieMetric(
+                                label = "RAM",
+                                percent = stats.ramPercent,
+                                sublabel = String.format(Locale.US, "%.1f / %.0f GB", stats.ramUsedGb, stats.ramTotalGb)
+                            )
+                            else -> PieMetric(
+                                label = "VRAM",
+                                percent = stats.vramPercent,
+                                sublabel = "${stats.vramUsedMb} / ${stats.vramTotalMb} MB"
+                            )
                         }
                     }
-                    ringMetrics.chunked(2).forEach { rowItems ->
+                    hwMetrics.chunked(2).forEach { rowItems ->
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             rowItems.forEach { item ->
-                                PieChartTile(
-                                    metric = item,
-                                    accent = accentColor,
-                                    ringSize = if (compactMode) 82.dp else 94.dp,
-                                    strokeWidth = 10.dp,
-                                    valueFontSize = 19,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                if (useRingStyle) {
+                                    PieChartTile(
+                                        metric = item,
+                                        accent = accentColor,
+                                        ringSize = if (compactMode) 76.dp else 88.dp,
+                                        strokeWidth = 9.dp,
+                                        valueFontSize = 18,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                } else {
+                                    HardwareBarTile(
+                                        metric = item,
+                                        accent = accentColor,
+                                        compact = compactMode,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
                             if (rowItems.size == 1) {
                                 Spacer(Modifier.weight(1f))
@@ -522,6 +599,23 @@ fun StatsScreen(
                             }
                         )
                     }
+                )
+                "wireless_charges" -> WirelessChargesCard(
+                    devices = stats.wirelessBatteries,
+                    alertSettings = stats.wirelessAlertSettings,
+                    backendLabel = stats.wirelessBackend,
+                    connected = connected,
+                    accent = accentColor,
+                    compact = compactMode,
+                    prefs = prefs,
+                    onRefresh = { client.refreshWirelessBatteries() },
+                    onSetDevicePref = { key, alias, hidden, thresh ->
+                        client.setWirelessDevicePref(key, alias, hidden, thresh)
+                    },
+                    onSetAlertSettings = { defThresh, warn105, notifyFull ->
+                        client.setWirelessAlertSettings(defThresh, warn105, notifyFull)
+                    },
+                    onClearHistory = { key -> client.clearWirelessHistory(key) }
                 )
                 "custom_progress" -> CustomProgressCard(
                     goals = progressGoals,
@@ -935,9 +1029,21 @@ private fun AiCreditsCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(rt.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = rt.name,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = OneColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
                                 val isAuto = rt.id.startsWith("auto:")
                                 Surface(
                                     shape = CircleShape,
@@ -949,6 +1055,8 @@ private fun AiCreditsCard(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (rt.error != null) OneColors.Danger else accent,
+                                        maxLines = 1,
+                                        softWrap = false,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                     )
                                 }
@@ -979,9 +1087,12 @@ private fun AiCreditsCard(
                     }
                     LinearProgressIndicator(
                         progress = { if (rt.error != null) 0f else animPct },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
                         color = barColor,
                         trackColor = OneColors.Canvas,
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {}
                     )
                 }
             }
@@ -1003,13 +1114,15 @@ private fun AiCreditsCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f).padding(end = 6.dp)) {
                             Text(tracker.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "${formatCompactNum(tracker.remaining)} / ${formatCompactNum(tracker.total)} ${tracker.unit} left",
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
-                                color = OneColors.TextSecondary
+                                color = OneColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1033,9 +1146,12 @@ private fun AiCreditsCard(
                     }
                     LinearProgressIndicator(
                         progress = { animPct },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
                         color = barColor,
                         trackColor = OneColors.Canvas,
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {}
                     )
                 }
             }
@@ -1117,9 +1233,12 @@ private fun CustomProgressCard(
                     }
                     LinearProgressIndicator(
                         progress = { animPct },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
                         color = barColor,
                         trackColor = OneColors.Canvas,
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {}
                     )
                 }
             }
@@ -1587,7 +1706,7 @@ private fun StorageDisksCard(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        "${disk.name} — ${String.format("%.0f/%.0f GB", disk.usedGb, disk.totalGb)} (${disk.percent.toInt()}%)",
+                                        "${disk.name} — ${String.format(Locale.US, "%.0f/%.0f GB", disk.usedGb, disk.totalGb)} (${disk.percent.toInt()}%)",
                                         color = OneColors.TextPrimary,
                                         fontSize = 13.sp
                                     )
@@ -1622,9 +1741,12 @@ private fun StorageDisksCard(
         }
         LinearProgressIndicator(
             progress = { animDisk },
-            modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
             color = dColor,
             trackColor = OneColors.Canvas,
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {}
         )
     }
 }
@@ -1632,10 +1754,23 @@ private fun StorageDisksCard(
 @Composable
 private fun TemperaturesCard(cpuTemp: Float?, gpuTemp: Float?, accent: Color) {
     TonalCard {
-        Text("Temperatures", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Temperatures", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            if (cpuTemp == null) {
+                Text(
+                    "Core Temp / LHM for CPU",
+                    fontSize = 10.5.sp,
+                    color = OneColors.TextMuted
+                )
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            TempBadge("CPU Temp", cpuTemp, accent, Modifier.weight(1f))
-            TempBadge("GPU Temp", gpuTemp, accent, Modifier.weight(1f))
+            TempBadge("CPU Die", cpuTemp, accent, Modifier.weight(1f))
+            TempBadge("GPU Die", gpuTemp, accent, Modifier.weight(1f))
         }
     }
 }
@@ -1643,21 +1778,22 @@ private fun TemperaturesCard(cpuTemp: Float?, gpuTemp: Float?, accent: Color) {
 @Composable
 private fun NetworkSpeedCard(downKbps: Float, upKbps: Float, accent: Color, compact: Boolean) {
     TonalCard {
-        Text("Network Speed", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        Text("Network", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(10.dp))
                     .background(OneColors.Canvas)
+                    .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
                     .padding(if (compact) 10.dp else 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("Download ↓", fontSize = 12.sp, color = OneColors.TextMuted)
+                Text("Download ↓", fontSize = 11.5.sp, color = OneColors.TextMuted)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     formatSpeed(downKbps),
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                     color = accent
@@ -1668,19 +1804,87 @@ private fun NetworkSpeedCard(downKbps: Float, upKbps: Float, accent: Color, comp
                     .weight(1f)
                     .clip(RoundedCornerShape(10.dp))
                     .background(OneColors.Canvas)
+                    .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
                     .padding(if (compact) 10.dp else 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("Upload ↑", fontSize = 12.sp, color = OneColors.TextMuted)
+                Text("Upload ↑", fontSize = 11.5.sp, color = OneColors.TextMuted)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     formatSpeed(upKbps),
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
                     color = OneColors.TextPrimary
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun HardwareBarTile(
+    metric: PieMetric,
+    accent: Color,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val animPct by animateFloatAsState(
+        targetValue = (metric.percent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(250),
+        label = "hw_${metric.label}"
+    )
+    val barColor = loadColorForPercent(metric.percent, accent)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = OneColors.Surface,
+        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = if (compact) 10.dp else 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 7.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = metric.label,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OneColors.TextSecondary
+                )
+                Text(
+                    text = "${metric.percent.toInt()}%",
+                    fontSize = if (compact) 16.sp else 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = barColor
+                )
+            }
+            LinearProgressIndicator(
+                progress = { animPct },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(CircleShape),
+                color = barColor,
+                trackColor = OneColors.Canvas,
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {}
+            )
+            Text(
+                text = metric.sublabel,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = OneColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -1715,9 +1919,12 @@ private fun MetricBarCard(
         }
         LinearProgressIndicator(
             progress = { animPct },
-            modifier = Modifier.fillMaxWidth().height(if (compact) 6.dp else 8.dp).clip(CircleShape),
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
             color = barColor,
             trackColor = OneColors.Canvas,
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {}
         )
     }
 }
@@ -1728,14 +1935,15 @@ private fun TempBadge(label: String, tempC: Float?, accent: Color, modifier: Mod
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(OneColors.Canvas)
+            .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
             .padding(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(label, fontSize = 12.sp, color = OneColors.TextMuted)
+        Text(label, fontSize = 11.5.sp, color = OneColors.TextMuted)
         Spacer(Modifier.height(4.dp))
         Text(
             text = tempC?.let { "${it.toInt()}°C" } ?: "—",
-            fontSize = 20.sp,
+            fontSize = 19.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace,
             color = tempC?.let { tempColor(it, accent) } ?: OneColors.TextMuted
@@ -1761,128 +1969,210 @@ private fun LandscapeDockView(
     val timeStr = remember(nowMs / 1000L) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
     }
+    val uptimeStr = remember(stats.uptimeSecs) {
+        val hrs = stats.uptimeSecs / 3600L
+        val mins = (stats.uptimeSecs % 3600L) / 60L
+        if (hrs > 0) "${hrs}h ${mins}m" else "${mins}m"
+    }
 
     val allPies = buildList {
         if (visibleMap["cpu"] == true) add(PieMetric("CPU", stats.cpuPercent, stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
         if (visibleMap["gpu"] == true) add(PieMetric("GPU", stats.gpuPercent, stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "Load"))
-        if (visibleMap["ram"] == true) add(PieMetric("RAM", stats.ramPercent, String.format("%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
+        if (visibleMap["ram"] == true) add(PieMetric("RAM", stats.ramPercent, String.format(Locale.US, "%.1f/%.0fG", stats.ramUsedGb, stats.ramTotalGb)))
         if (visibleMap["vram"] == true) add(PieMetric("VRAM", stats.vramPercent, "${stats.vramUsedMb}/${stats.vramTotalMb}M"))
         if (visibleMap["disks"] == true) {
             val mount = activeDisk?.mount?.trimEnd('\\') ?: "C:"
             val u = activeDisk?.usedGb ?: stats.diskUsedGb
             val t = activeDisk?.totalGb ?: stats.diskTotalGb
             val p = activeDisk?.percent ?: stats.diskPercent
-            add(PieMetric("Disk $mount", p, String.format("%.0f/%.0fG", u, t)))
+            add(PieMetric("Disk $mount", p, String.format(Locale.US, "%.0f/%.0fG", u, t)))
         }
     }
+
+    val visibleWireless = remember(stats.wirelessBatteries) {
+        stats.wirelessBatteries.filter { !it.hidden && it.connected }.take(3)
+    }
+
+    val dockBars = buildList {
+        if (visibleMap["ai_credits"] == true) {
+            remoteAiTrackers.filter { it.error == null }.take(2).forEach { rt ->
+                val pct = ((rt.remaining / rt.total) * 100f).coerceIn(0f, 100f)
+                add(Triple(rt.name, "${formatCompactNum(rt.remaining)}${if (rt.unit == "%") "%" else " ${rt.unit}"}", pct to remainingColorForPercent(pct, accent)))
+            }
+            val slotsLeft = (2 - size).coerceAtLeast(0)
+            if (slotsLeft > 0) {
+                aiTrackers.take(slotsLeft).forEach { t ->
+                    val pct = ((t.remaining / t.total) * 100f).coerceIn(0f, 100f)
+                    add(Triple(t.name, "${formatCompactNum(t.remaining)} ${t.unit}", pct to remainingColorForPercent(pct, accent)))
+                }
+            }
+        }
+        if (visibleMap["custom_progress"] == true) {
+            progressGoals.take((3 - size).coerceAtLeast(0)).forEach { g ->
+                val pct = ((g.current / g.target) * 100f).coerceIn(0f, 100f)
+                add(Triple(g.title, "${formatCompactNum(g.current)}/${formatCompactNum(g.target)}", pct to if (pct >= 100f) OneColors.Success else accent))
+            }
+        }
+    }.take(3)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(OneColors.Canvas)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Top telemetry strip: status + clock + temps + network + exit
+        // Zone 1: Top Telemetry Bar (Clock + Temps + Network + Wireless Device Pills + Exit)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Left: Live dot + Clock + Uptime
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
+                        .size(8.dp)
                         .clip(CircleShape)
                         .background(if (connected) OneColors.Success else OneColors.Warning)
                 )
-                if (visibleMap["clock"] == true) {
-                    Text(timeStr, fontSize = 18.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = OneColors.TextPrimary)
-                } else {
-                    Text("OneControll Dock", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = OneColors.TextPrimary)
+                Text(
+                    text = if (visibleMap["clock"] == true) timeStr else "Dock",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = OneColors.TextPrimary
+                )
+                if (connected && stats.uptimeSecs > 0) {
+                    Text(
+                        text = uptimeStr,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.TextMuted
+                    )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (visibleMap["temps"] == true) {
-                    Text(
-                        text = "CPU ${stats.cpuTempC?.let { "${it.toInt()}°C" } ?: "—"}  ·  GPU ${stats.gpuTempC?.let { "${it.toInt()}°C" } ?: "—"}",
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = OneColors.TextSecondary
-                    )
-                }
+            // Center: Horizontally scrollable live pills (Network, Temps, Wireless Devices)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (visibleMap["network"] == true) {
-                    Text(
-                        text = "↓ ${formatSpeed(stats.netDownKbps)}   ↑ ${formatSpeed(stats.netUpKbps)}",
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = accent
-                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                    ) {
+                        Text(
+                            text = "↓ ${formatSpeed(stats.netDownKbps)}  ↑ ${formatSpeed(stats.netUpKbps)}",
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                if (visibleMap["temps"] == true && (stats.cpuTempC != null || stats.gpuTempC != null)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                    ) {
+                        val tempText = buildList {
+                            stats.cpuTempC?.let { add("CPU ${it.toInt()}°C") }
+                            stats.gpuTempC?.let { add("GPU ${it.toInt()}°C") }
+                        }.joinToString(" · ")
+                        Text(
+                            text = tempText,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                if (visibleMap["wireless_charges"] == true) {
+                    visibleWireless.forEach { dev ->
+                        val dColor = resolveDeviceColor(dev, true, accent)
+                        Surface(
+                            shape = CircleShape,
+                            color = OneColors.Surface,
+                            border = BorderStroke(1.dp, dColor.copy(alpha = 0.4f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = wirelessDeviceIcon(dev.kind),
+                                    contentDescription = null,
+                                    tint = dColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "${dev.name.take(10)} ${dev.percent}%",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = OneColors.TextPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
+            // Right: Exit button
             FilledTonalButton(
                 onClick = onExitFullscreen,
                 shape = CircleShape,
-                modifier = Modifier.height(36.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp)
+                modifier = Modifier.height(34.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = OneColors.SurfaceHigh,
+                    contentColor = OneColors.TextPrimary
+                )
             ) {
-                Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Exit", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        // Main Horizontal Row of Donut/Ring Charts
+        // Zone 2: Adaptive Vitals Ring Strip (BoxWithConstraints guarantees zero clipping on any landscape phone)
         if (allPies.isNotEmpty()) {
-            val ringSize = if (allPies.size <= 3) 118.dp else if (allPies.size == 4) 100.dp else 86.dp
-            val strokeW = if (allPies.size <= 3) 12.dp else 10.dp
-            val fontSz = if (allPies.size <= 3) 22 else 18
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().weight(1f)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
             ) {
                 allPies.forEach { item ->
-                    PieChartTile(
+                    DockAdaptiveRingTile(
                         metric = item,
                         accent = accent,
-                        ringSize = ringSize,
-                        strokeWidth = strokeW,
-                        valueFontSize = fontSz,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
                     )
                 }
             }
         }
 
-        // Bottom strip for AI Credits & Custom Progress Bars in Landscape Dock
-        val dockBars = buildList {
-            if (visibleMap["ai_credits"] == true) {
-                remoteAiTrackers.filter { it.error == null }.take(2).forEach { rt ->
-                    val pct = ((rt.remaining / rt.total) * 100f).coerceIn(0f, 100f)
-                    add(Triple("${rt.name} · Live", "${formatCompactNum(rt.remaining)} ${rt.unit}", pct to remainingColorForPercent(pct, accent)))
-                }
-                val slotsLeft = (2 - size).coerceAtLeast(0)
-                if (slotsLeft > 0) {
-                    aiTrackers.take(slotsLeft).forEach { t ->
-                        val pct = ((t.remaining / t.total) * 100f).coerceIn(0f, 100f)
-                        add(Triple(t.name, "${formatCompactNum(t.remaining)} ${t.unit}", pct to remainingColorForPercent(pct, accent)))
-                    }
-                }
-            }
-            if (visibleMap["custom_progress"] == true) {
-                progressGoals.take(2).forEach { g ->
-                    val pct = ((g.current / g.target) * 100f).coerceIn(0f, 100f)
-                    add(Triple(g.title, "${formatCompactNum(g.current)}/${formatCompactNum(g.target)}", pct to if (pct >= 100f) OneColors.Success else accent))
-                }
-            }
-        }
+        // Zone 3: Compact Bottom Live Progress Strip (AI Credits & Goals, zero text collision)
         if (dockBars.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 dockBars.forEach { (label, valText, pctPair) ->
                     val (pct, color) = pctPair
                     Column(
@@ -1891,21 +2181,133 @@ private fun LandscapeDockView(
                             .clip(RoundedCornerShape(10.dp))
                             .background(OneColors.Surface)
                             .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                            .padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(valText, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = color)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = OneColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = valText,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = color
+                            )
                         }
                         LinearProgressIndicator(
-                            progress = { pct / 100f },
-                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            progress = { (pct / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape),
                             color = color,
                             trackColor = OneColors.Canvas,
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {}
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockAdaptiveRingTile(
+    metric: PieMetric,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    val sweep by animateFloatAsState(
+        targetValue = (metric.percent.coerceIn(0f, 100f) / 100f) * 360f,
+        animationSpec = tween(260),
+        label = "dock_${metric.label}"
+    )
+    val sliceColor = loadColorForPercent(metric.percent, accent)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = OneColors.Surface,
+        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+        modifier = modifier
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val ringSize = minOf(maxWidth - 12.dp, maxHeight - 46.dp).coerceIn(52.dp, 118.dp)
+            val strokeW = (ringSize.value * 0.105f).dp.coerceIn(6.dp, 11.dp)
+            val valFont = (ringSize.value * 0.21f).toInt().coerceIn(13, 22)
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = metric.label,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OneColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(6.dp))
+                Box(modifier = Modifier.size(ringSize), contentAlignment = Alignment.Center) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val sw = strokeW.toPx()
+                        val inset = sw / 2f
+                        val arcSize = Size(size.width - sw, size.height - sw)
+                        drawArc(
+                            color = OneColors.Canvas,
+                            startAngle = -90f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = sw, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = sliceColor,
+                            startAngle = -90f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = sw, cap = StrokeCap.Round)
+                        )
+                    }
+                    Text(
+                        text = "${metric.percent.toInt()}%",
+                        fontSize = valFont.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.TextPrimary
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = metric.sublabel,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = OneColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -1984,4 +2386,1094 @@ private fun PieChartTile(
             )
         }
     }
+}
+
+
+private fun parseHexColorOrNull(hex: String): Color? {
+    val clean = hex.trim().removePrefix("#")
+    if (clean.length != 6) return null
+    return runCatching {
+        val rgb = clean.toLong(16)
+        Color(0xFF000000L or rgb)
+    }.getOrNull()
+}
+
+private fun wirelessDeviceIcon(kind: String) = when (kind) {
+    "laptop" -> Icons.Outlined.Laptop
+    "audio" -> Icons.Outlined.Headphones
+    "mouse" -> Icons.Outlined.Mouse
+    "keyboard" -> Icons.Outlined.Keyboard
+    "controller" -> Icons.Outlined.SportsEsports
+    "phone" -> Icons.Outlined.Smartphone
+    "pen" -> Icons.Outlined.Edit
+    else -> Icons.Outlined.Bluetooth
+}
+
+private fun formatDurationHoursShort(hours: Float): String {
+    return when {
+        hours >= 48f -> {
+            val d = (hours / 24f).toInt()
+            val h = (hours % 24f).toInt()
+            if (h > 0) "~${d}d ${h}h" else "~${d}d"
+        }
+        hours >= 1f -> {
+            val h = hours.toInt()
+            val m = ((hours - h) * 60f).roundToInt()
+            if (m >= 10 && h < 12) "~${h}h ${m}m" else "~${h}h"
+        }
+        else -> "~${(hours * 60f).roundToInt().coerceAtLeast(1)}m"
+    }
+}
+
+private fun resolveDeviceColor(
+    dev: WirelessBattery,
+    useBrandColors: Boolean,
+    accent: Color,
+): Color {
+    if (!dev.connected) return OneColors.TextMuted
+    if (dev.full) return OneColors.Success
+    if (!dev.charging && dev.percent <= 15) return OneColors.Danger
+    if (!dev.charging && dev.percent <= 25) return OneColors.Warning
+    if (useBrandColors) {
+        parseHexColorOrNull(dev.brandColor)?.let { return it }
+    }
+    return accent
+}
+
+@Composable
+private fun WirelessChargesCard(
+    devices: List<WirelessBattery>,
+    alertSettings: WirelessAlertSettings,
+    backendLabel: String,
+    connected: Boolean,
+    accent: Color,
+    compact: Boolean,
+    prefs: android.content.SharedPreferences,
+    onRefresh: () -> Unit,
+    onSetDevicePref: (key: String, alias: String?, hidden: Boolean?, alertThreshold: Int?) -> Unit,
+    onSetAlertSettings: (defaultThreshold: Int, warn105: Boolean, notifyFull: Boolean) -> Unit,
+    onClearHistory: (key: String?) -> Unit,
+) {
+    var displayStyle by remember { mutableStateOf(prefs.getString("wireless_style", "list") ?: "list") }
+    var useBrandColors by remember { mutableStateOf(prefs.getBoolean("wireless_brand_colors", true)) }
+    var dimSleeping by remember { mutableStateOf(prefs.getBoolean("wireless_dim_sleeping", true)) }
+    var showDisconnected by remember { mutableStateOf(prefs.getBoolean("wireless_show_disconnected", false)) }
+
+    DisposableEffect(prefs) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
+            displayStyle = p.getString("wireless_style", "list") ?: "list"
+            useBrandColors = p.getBoolean("wireless_brand_colors", true)
+            dimSleeping = p.getBoolean("wireless_dim_sleeping", true)
+            showDisconnected = p.getBoolean("wireless_show_disconnected", false)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(l) }
+    }
+
+    var selectedDeviceKey by remember { mutableStateOf<String?>(null) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+
+    val visibleDevices = remember(devices, showDisconnected) {
+        devices.filter { !it.hidden && (showDisconnected || it.connected) }
+    }
+    val hiddenDevices = remember(devices) { devices.filter { it.hidden } }
+    val selectedDevice = remember(devices, selectedDeviceKey) {
+        selectedDeviceKey?.let { k -> devices.find { it.key == k } }
+    }
+
+    TonalCard {
+        // Header row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        "Wireless Devices",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextPrimary
+                    )
+                    if (connected && visibleDevices.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = OneColors.SurfaceHigh,
+                            border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                        ) {
+                            Text(
+                                text = "${visibleDevices.size}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = OneColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                if (connected) {
+                    Text(
+                        text = backendLabel,
+                        fontSize = 11.sp,
+                        color = OneColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                // Cycle display style: list -> compact -> rings
+                IconButton(
+                    onClick = {
+                        val next = when (displayStyle) {
+                            "list" -> "compact"
+                            "compact" -> "rings"
+                            else -> "list"
+                        }
+                        displayStyle = next
+                        prefs.edit().putString("wireless_style", next).apply()
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = when (displayStyle) {
+                            "compact" -> Icons.Outlined.GridView
+                            "rings" -> Icons.Outlined.DonutLarge
+                            else -> Icons.Outlined.ViewAgenda
+                        },
+                        contentDescription = "Switch view style",
+                        tint = OneColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = connected,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Refresh wireless batteries",
+                        tint = if (connected) accent else OneColors.TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { showSettingsDialog = true },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = "Wireless device settings",
+                        tint = OneColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        if (!connected || visibleDevices.isEmpty()) {
+            Spacer(Modifier.height(if (compact) 4.dp else 8.dp))
+            Text(
+                text = if (!connected) "Connect to PC to monitor wireless mice, headsets, keyboards, controllers, and laptop battery."
+                else "No wireless devices detected yet. Tap refresh or wake your wireless device.",
+                fontSize = 12.sp,
+                color = OneColors.TextMuted
+            )
+        } else {
+            Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
+            when (displayStyle) {
+                "compact" -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        visibleDevices.chunked(2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                pair.forEach { dev ->
+                                    WirelessCompactTile(
+                                        dev = dev,
+                                        color = resolveDeviceColor(dev, useBrandColors, accent),
+                                        dimmed = dimSleeping && (dev.asleep || !dev.connected),
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { selectedDeviceKey = dev.key }
+                                    )
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+                "rings" -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        visibleDevices.chunked(3).forEach { trio ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                trio.forEach { dev ->
+                                    WirelessRingTile(
+                                        dev = dev,
+                                        color = resolveDeviceColor(dev, useBrandColors, accent),
+                                        dimmed = dimSleeping && (dev.asleep || !dev.connected),
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { selectedDeviceKey = dev.key }
+                                    )
+                                }
+                                repeat(3 - trio.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)) {
+                        visibleDevices.forEach { dev ->
+                            WirelessDetailedRow(
+                                dev = dev,
+                                color = resolveDeviceColor(dev, useBrandColors, accent),
+                                dimmed = dimSleeping && (dev.asleep || !dev.connected),
+                                compact = compact,
+                                onClick = { selectedDeviceKey = dev.key }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (selectedDevice != null) {
+        WirelessDeviceDetailDialog(
+            dev = selectedDevice,
+            defaultAlertThreshold = alertSettings.defaultThreshold,
+            color = resolveDeviceColor(selectedDevice, useBrandColors, accent),
+            onDismiss = { selectedDeviceKey = null },
+            onRename = { newAlias -> onSetDevicePref(selectedDevice.key, newAlias, null, null) },
+            onSetThreshold = { thresh -> onSetDevicePref(selectedDevice.key, null, null, thresh) },
+            onToggleHidden = { hide ->
+                onSetDevicePref(selectedDevice.key, null, hide, null)
+                if (hide) selectedDeviceKey = null
+            },
+            onClearHistory = { onClearHistory(selectedDevice.key) }
+        )
+    }
+
+    if (showSettingsDialog) {
+        WirelessSettingsDialog(
+            displayStyle = displayStyle,
+            useBrandColors = useBrandColors,
+            dimSleeping = dimSleeping,
+            showDisconnected = showDisconnected,
+            alertSettings = alertSettings,
+            hiddenDevices = hiddenDevices,
+            onDismiss = { showSettingsDialog = false },
+            onStyleChange = {
+                displayStyle = it
+                prefs.edit().putString("wireless_style", it).apply()
+            },
+            onBrandColorsChange = {
+                useBrandColors = it
+                prefs.edit().putBoolean("wireless_brand_colors", it).apply()
+            },
+            onDimSleepingChange = {
+                dimSleeping = it
+                prefs.edit().putBoolean("wireless_dim_sleeping", it).apply()
+            },
+            onShowDisconnectedChange = {
+                showDisconnected = it
+                prefs.edit().putBoolean("wireless_show_disconnected", it).apply()
+            },
+            onAlertSettingsChange = onSetAlertSettings,
+            onUnhide = { key -> onSetDevicePref(key, null, false, null) },
+            onClearAllHistory = { onClearHistory(null) }
+        )
+    }
+}
+
+@Composable
+private fun WirelessIconBadge(
+    dev: WirelessBattery,
+    color: Color,
+    size: Dp = 36.dp,
+) {
+    Box(modifier = Modifier.size(size)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(10.dp))
+                .background(color.copy(alpha = 0.14f))
+                .border(1.dp, color.copy(alpha = 0.32f), RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = wirelessDeviceIcon(dev.kind),
+                contentDescription = dev.kind,
+                tint = color,
+                modifier = Modifier.size(size * 0.52f)
+            )
+        }
+        if (dev.badge.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = OneColors.Canvas,
+                border = BorderStroke(1.dp, color.copy(alpha = 0.55f)),
+                modifier = Modifier.align(Alignment.BottomEnd)
+            ) {
+                Text(
+                    text = dev.badge,
+                    fontSize = 7.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = color,
+                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 0.5.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WirelessDetailedRow(
+    dev: WirelessBattery,
+    color: Color,
+    dimmed: Boolean,
+    compact: Boolean,
+    onClick: () -> Unit,
+) {
+    val animFrac by animateFloatAsState(
+        targetValue = (dev.percent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(420),
+        label = "batt_${dev.key}"
+    )
+    val subLine = remember(dev) {
+        buildList {
+            if (dev.detail.isNotBlank()) add(dev.detail)
+            if (dev.asleep) add("Asleep")
+            else if (!dev.connected) add("Offline")
+            else {
+                dev.estHoursLeft?.let { add("${formatDurationHoursShort(it)} left") }
+                dev.drainPerHour?.let { add(String.format(Locale.US, "%.1f%%/hr", it)) }
+                dev.healthPercent?.let { add("Health $it%") }
+            }
+        }.joinToString(" · ")
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(11.dp),
+        color = OneColors.SurfaceHigh.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (dimmed) 0.55f else 1f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            WirelessIconBadge(dev = dev, color = color, size = if (compact) 32.dp else 36.dp)
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = dev.name,
+                            fontSize = if (compact) 12.5.sp else 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = OneColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (dev.via.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = OneColors.Surface,
+                                border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                            ) {
+                                Text(
+                                    text = dev.via,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = OneColors.TextMuted,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(6.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        if (dev.full) {
+                            Icon(
+                                imageVector = Icons.Outlined.CheckCircle,
+                                contentDescription = "Fully charged",
+                                tint = OneColors.Success,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else if (dev.charging) {
+                            Icon(
+                                imageVector = Icons.Outlined.Bolt,
+                                contentDescription = "Charging",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Text(
+                            text = if (!dev.connected) "×" else "${dev.percent}%",
+                            fontSize = if (compact) 12.5.sp else 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            color = color
+                        )
+                    }
+                }
+
+                if (subLine.isNotEmpty()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = subLine,
+                        fontSize = 11.sp,
+                        color = OneColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Spacer(Modifier.height(5.dp))
+                LinearProgressIndicator(
+                    progress = { animFrac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(CircleShape),
+                    color = if (dev.charging && !dev.full) Color(0xFF38BDF8) else color,
+                    trackColor = OneColors.Canvas,
+                    strokeCap = StrokeCap.Round,
+                    gapSize = 0.dp,
+                    drawStopIndicator = {}
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WirelessCompactTile(
+    dev: WirelessBattery,
+    color: Color,
+    dimmed: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val animFrac by animateFloatAsState(
+        targetValue = (dev.percent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(420),
+        label = "tile_${dev.key}"
+    )
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(11.dp),
+        color = OneColors.SurfaceHigh.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+        modifier = modifier.alpha(if (dimmed) 0.55f else 1f)
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WirelessIconBadge(dev = dev, color = color, size = 28.dp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (dev.full) {
+                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = OneColors.Success, modifier = Modifier.size(13.dp))
+                    } else if (dev.charging) {
+                        Icon(Icons.Outlined.Bolt, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(14.dp))
+                    }
+                    Text(
+                        text = if (!dev.connected) "×" else "${dev.percent}%",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = color
+                    )
+                }
+            }
+            Text(
+                text = dev.name,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = OneColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            LinearProgressIndicator(
+                progress = { animFrac },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(CircleShape),
+                color = if (dev.charging && !dev.full) Color(0xFF38BDF8) else color,
+                trackColor = OneColors.Canvas,
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {}
+            )
+        }
+    }
+}
+
+@Composable
+private fun WirelessRingTile(
+    dev: WirelessBattery,
+    color: Color,
+    dimmed: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val animPct by animateFloatAsState(
+        targetValue = dev.percent.toFloat().coerceIn(0f, 100f),
+        animationSpec = tween(420),
+        label = "ring_${dev.key}"
+    )
+    val ringColor = if (dev.charging && !dev.full) Color(0xFF38BDF8) else color
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = OneColors.SurfaceHigh.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+        modifier = modifier.alpha(if (dimmed) 0.55f else 1f)
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(modifier = Modifier.size(50.dp), contentAlignment = Alignment.Center) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val sw = 4.5.dp.toPx()
+                    val inset = sw / 2f
+                    val arcSize = Size(size.width - sw, size.height - sw)
+                    drawArc(
+                        color = OneColors.Canvas,
+                        startAngle = -90f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = sw, cap = StrokeCap.Round)
+                    )
+                    drawArc(
+                        color = ringColor,
+                        startAngle = -90f,
+                        sweepAngle = (animPct / 100f) * 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = arcSize,
+                        style = Stroke(width = sw, cap = StrokeCap.Round)
+                    )
+                }
+                Icon(
+                    imageVector = wirelessDeviceIcon(dev.kind),
+                    contentDescription = dev.kind,
+                    tint = ringColor,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Text(
+                text = if (!dev.connected) "×" else "${dev.percent}%",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = ringColor
+            )
+            Text(
+                text = dev.name,
+                fontSize = 11.sp,
+                color = OneColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun BatteryHistoryChart(
+    samples: List<BatterySamplePoint>,
+    accent: Color,
+) {
+    if (samples.size < 2) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(104.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(OneColors.Canvas)
+                .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Collecting history readings… (${samples.size} sample${if (samples.size == 1) "" else "s"})",
+                fontSize = 11.5.sp,
+                color = OneColors.TextMuted
+            )
+        }
+        return
+    }
+
+    val minPct = samples.minOf { it.pct }
+    val maxPct = samples.maxOf { it.pct }
+    val minTs = samples.first().ts
+    val maxTs = samples.last().ts.coerceAtLeast(minTs + 1L)
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(116.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(OneColors.Canvas)
+                .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 10.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                // 0%, 50%, 100% guides
+                listOf(0f, 0.5f, 1f).forEach { frac ->
+                    val y = h * frac
+                    drawLine(
+                        color = OneColors.BorderSubtle.copy(alpha = 0.7f),
+                        start = Offset(0f, y),
+                        end = Offset(w, y),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+
+                val linePath = Path()
+                val fillPath = Path()
+                samples.forEachIndexed { idx, s ->
+                    val x = ((s.ts - minTs).toFloat() / (maxTs - minTs).toFloat()).coerceIn(0f, 1f) * w
+                    val y = h - (s.pct.toFloat() / 100f).coerceIn(0f, 1f) * h
+                    if (idx == 0) {
+                        linePath.moveTo(x, y)
+                        fillPath.moveTo(x, h)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        linePath.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                    if (idx == samples.lastIndex) {
+                        fillPath.lineTo(x, h)
+                        fillPath.close()
+                    }
+                }
+
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.0f))
+                    )
+                )
+                drawPath(
+                    path = linePath,
+                    color = accent,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+
+                // Latest reading dot
+                val last = samples.last()
+                val lx = w
+                val ly = h - (last.pct.toFloat() / 100f).coerceIn(0f, 1f) * h
+                drawCircle(color = accent, radius = 3.5.dp.toPx(), center = Offset(lx, ly))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Low $minPct%", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+            Text("${samples.size} samples", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+            Text("High $maxPct%", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = OneColors.TextMuted)
+        }
+    }
+}
+
+@Composable
+private fun WirelessDeviceDetailDialog(
+    dev: WirelessBattery,
+    defaultAlertThreshold: Int,
+    color: Color,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit,
+    onSetThreshold: (Int) -> Unit,
+    onToggleHidden: (Boolean) -> Unit,
+    onClearHistory: () -> Unit,
+) {
+    var range by remember { mutableStateOf("24h") }
+    var aliasText by remember(dev.key, dev.name) { mutableStateOf(dev.name) }
+    val samples = when (range) {
+        "7d" -> dev.history7d
+        "30d" -> dev.history30d
+        else -> dev.history24h
+    }
+    val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OneColors.Surface,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                WirelessIconBadge(dev = dev, color = color, size = 38.dp)
+                Column(Modifier.weight(1f)) {
+                    Text(dev.name, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val meta = buildList {
+                        if (dev.brand.isNotBlank()) add(dev.brand)
+                        if (dev.via.isNotBlank()) add(dev.via)
+                        if (dev.millivolts > 0) add("${dev.millivolts} mV")
+                        dev.healthPercent?.let { add("Health $it%") }
+                    }.joinToString(" · ")
+                    if (meta.isNotEmpty()) {
+                        Text(meta, fontSize = 11.5.sp, color = OneColors.TextSecondary)
+                    }
+                }
+                Text(
+                    text = "${dev.percent}%",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = color
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (dev.detail.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = OneColors.SurfaceHigh,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = dev.detail,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+
+                // Drain & Runtime analytics strip
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "Drain" to (dev.drainPerHour?.let { String.format(Locale.US, "%.1f%%/h", it) } ?: "—"),
+                        "Time Left" to (dev.estHoursLeft?.let { formatDurationHoursShort(it) } ?: if (dev.charging) "Charging" else "—"),
+                        "Full Run" to (dev.estFullHours?.let { formatDurationHoursShort(it) } ?: "—"),
+                    ).forEach { (label, value) ->
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = OneColors.Canvas,
+                            border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(label, fontSize = 10.sp, color = OneColors.TextMuted)
+                                Spacer(Modifier.height(2.dp))
+                                Text(value, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = OneColors.TextPrimary, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+
+                // History range selector + chart
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Battery History", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("24h", "7d", "30d").forEach { r ->
+                            FilterChip(
+                                selected = range == r,
+                                onClick = { range = r },
+                                label = { Text(r, fontSize = 11.sp) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                        }
+                    }
+                }
+                BatteryHistoryChart(samples = samples, accent = color)
+
+                // Recent charging sessions
+                if (dev.chargeSessions.isNotEmpty()) {
+                    Text("Recent Charging Sessions", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        dev.chargeSessions.take(4).forEach { cs ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(OneColors.Canvas)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${cs.startPct}% → ${cs.endPct}%${if (cs.completed) " ✓" else ""}",
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (cs.completed) OneColors.Success else OneColors.TextPrimary
+                                )
+                                Text(
+                                    text = "${cs.durationMin}m · ${dateFmt.format(Date(cs.endTs * 1000L))}",
+                                    fontSize = 10.5.sp,
+                                    color = OneColors.TextMuted
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Custom alias rename
+                Text("Custom Name", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = aliasText,
+                        onValueChange = { aliasText = it.take(32) },
+                        singleLine = true,
+                        placeholder = { Text(dev.rawName, fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = { onRename(aliasText.trim()) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text("Save", fontSize = 12.sp)
+                    }
+                }
+                if (dev.name != dev.rawName) {
+                    TextButton(
+                        onClick = {
+                            aliasText = dev.rawName
+                            onRename("")
+                        },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text("Reset to '${dev.rawName}'", fontSize = 11.5.sp, color = OneColors.TextSecondary)
+                    }
+                }
+
+                // Per-device alert threshold
+                Text("Low-Battery Phone Alert", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        -1 to "Default ($defaultAlertThreshold%)",
+                        0 to "Off",
+                        10 to "10%",
+                        15 to "15%",
+                        20 to "20%",
+                        30 to "30%",
+                    ).forEach { (valInt, label) ->
+                        FilterChip(
+                            selected = dev.alertThreshold == valInt,
+                            onClick = { onSetThreshold(valInt) },
+                            label = { Text(label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                // Hide & Clear actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = { onToggleHidden(!dev.hidden) }) {
+                        Text(if (dev.hidden) "Unhide Device" else "Hide Device", fontSize = 12.sp, color = OneColors.TextSecondary)
+                    }
+                    TextButton(onClick = onClearHistory) {
+                        Text("Clear History", fontSize = 12.sp, color = OneColors.Danger)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
+private fun WirelessSettingsDialog(
+    displayStyle: String,
+    useBrandColors: Boolean,
+    dimSleeping: Boolean,
+    showDisconnected: Boolean,
+    alertSettings: WirelessAlertSettings,
+    hiddenDevices: List<WirelessBattery>,
+    onDismiss: () -> Unit,
+    onStyleChange: (String) -> Unit,
+    onBrandColorsChange: (Boolean) -> Unit,
+    onDimSleepingChange: (Boolean) -> Unit,
+    onShowDisconnectedChange: (Boolean) -> Unit,
+    onAlertSettingsChange: (defaultThreshold: Int, warn105: Boolean, notifyFull: Boolean) -> Unit,
+    onUnhide: (String) -> Unit,
+    onClearAllHistory: () -> Unit,
+) {
+    var defThresh by remember(alertSettings) { mutableIntStateOf(alertSettings.defaultThreshold) }
+    var warn105 by remember(alertSettings) { mutableStateOf(alertSettings.warn10And5) }
+    var notifyFull by remember(alertSettings) { mutableStateOf(alertSettings.notifyFull) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OneColors.Surface,
+        title = {
+            Text("Wireless Devices Settings", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Display Style", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("list" to "Detailed", "compact" to "Compact", "rings" to "Rings").forEach { (id, label) ->
+                        FilterChip(
+                            selected = displayStyle == id,
+                            onClick = { onStyleChange(id) },
+                            label = { Text(label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Brand Colors (Razer, Logi, Xbox…)", fontSize = 12.5.sp, color = OneColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Switch(checked = useBrandColors, onCheckedChange = onBrandColorsChange)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Dim sleeping devices", fontSize = 12.5.sp, color = OneColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Switch(checked = dimSleeping, onCheckedChange = onDimSleepingChange)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Show disconnected devices", fontSize = 12.5.sp, color = OneColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Switch(checked = showDisconnected, onCheckedChange = onShowDisconnectedChange)
+                }
+
+                HorizontalDivider(color = OneColors.BorderSubtle)
+                Text("Smart Battery Phone Alerts", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0, 10, 15, 20, 25, 30, 40).forEach { pct ->
+                        FilterChip(
+                            selected = defThresh == pct,
+                            onClick = {
+                                defThresh = pct
+                                onAlertSettingsChange(pct, warn105, notifyFull)
+                            },
+                            label = { Text(if (pct == 0) "Off" else "$pct%", fontSize = 11.sp) }
+                        )
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Warn again at 10% & 5%", fontSize = 12.5.sp, color = OneColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = warn105,
+                        onCheckedChange = {
+                            warn105 = it
+                            onAlertSettingsChange(defThresh, it, notifyFull)
+                        }
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Notify when fully charged", fontSize = 12.5.sp, color = OneColors.TextPrimary, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = notifyFull,
+                        onCheckedChange = {
+                            notifyFull = it
+                            onAlertSettingsChange(defThresh, warn105, it)
+                        }
+                    )
+                }
+
+                if (hiddenDevices.isNotEmpty()) {
+                    HorizontalDivider(color = OneColors.BorderSubtle)
+                    Text("Hidden Devices (${hiddenDevices.size})", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    hiddenDevices.forEach { d ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(d.name, fontSize = 12.sp, color = OneColors.TextSecondary, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { onUnhide(d.key) }) { Text("Show", fontSize = 11.5.sp) }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = OneColors.BorderSubtle)
+                TextButton(onClick = onClearAllHistory) {
+                    Text("Clear All Battery History", fontSize = 12.sp, color = OneColors.Danger)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
 }

@@ -5,7 +5,7 @@
 //! - Provides a Remote AI Approval queue (`POST /api/ai-approval`) so local AI agent hooks
 //!   can ask the phone for Allow / Deny / Always Allow / Reply in real time.
 
-use crate::protocol::{AiApprovalRequest, AiCodingSession, AiModelOption, AiPromptResult};
+use crate::protocol::{AiApprovalRequest, AiChatTurn, AiCodingSession, AiModelOption, AiPromptResult};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,6 +51,7 @@ pub struct AiCodingManager {
     hooks_status: Arc<Mutex<String>>,
     available_models: Arc<Mutex<Vec<AiModelOption>>>,
     waiters: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecisionResponse>>>>,
+    running_tasks: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
     pub tx: watch::Sender<AiCodingSnapshot>,
     pub rx: watch::Receiver<AiCodingSnapshot>,
 }
@@ -71,6 +72,7 @@ impl AiCodingManager {
             hooks_status: Arc::new(Mutex::new(initial_hooks)),
             available_models: Arc::new(Mutex::new(Vec::new())),
             waiters: Arc::new(Mutex::new(HashMap::new())),
+            running_tasks: Arc::new(Mutex::new(HashMap::new())),
             tx,
             rx,
         }
@@ -193,6 +195,40 @@ impl AiCodingManager {
         }
     }
 
+    pub fn stop_prompt(&self, id: &str) {
+        if let Some(handle) = self.running_tasks.lock().unwrap().remove(id) {
+            handle.abort();
+        }
+        let mut updated = false;
+        let updated_item = {
+            let mut list = self.prompts.lock().unwrap();
+            let mut cloned = None;
+            if let Some(item) = list.iter_mut().find(|p| p.id == id && p.status == "running") {
+                item.status = "error".into();
+                item.summary = "Stopped by user".into();
+                item.raw_output = "Stopped by user".into();
+                item.turns.push(AiChatTurn {
+                    role: "error".into(),
+                    text: "Stopped by user".into(),
+                    summary: "Stopped by user".into(),
+                    attachments: Vec::new(),
+                    duration_ms: 0,
+                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                });
+                updated = true;
+                cloned = Some(item.clone());
+            }
+            if updated {
+                save_persisted_prompts(&list);
+            }
+            cloned
+        };
+        if let Some(item) = updated_item {
+            write_chat_markdown(&item);
+            self.publish();
+        }
+    }
+
     pub fn spawn_ai_prompt(
         self: &Arc<Self>,
         tool: String,
@@ -201,6 +237,7 @@ impl AiCodingManager {
         model: Option<String>,
         effort: Option<String>,
         attachments: Vec<String>,
+        reply_to_id: Option<String>,
     ) {
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() && attachments.is_empty() {
@@ -211,17 +248,10 @@ impl AiCodingManager {
         } else {
             trimmed
         };
-        let id = format!("prm-{}", chrono::Utc::now().timestamp_millis());
-        let resolved_tool = resolve_prompt_tool(&tool);
         let eff_norm = normalize_effort(effort.as_deref());
         let model_opt = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !m.eq_ignore_ascii_case("default"));
-        let initial_model = model_opt
-            .as_deref()
-            .map(prettify_model_id)
-            .unwrap_or_else(|| default_model_label(&resolved_tool));
-        let stored_path = ai_chat_md_path(&id).to_string_lossy().to_string();
         let attachment_names: Vec<String> = attachments
             .iter()
             .map(|p| {
@@ -232,31 +262,151 @@ impl AiCodingManager {
                     .to_string()
             })
             .collect();
+        let now_str = Local::now().format("%H:%M:%S").to_string();
 
-        let entry = AiPromptResult {
-            id: id.clone(),
-            tool: resolved_tool.clone(),
-            model: initial_model.clone(),
-            effort: effort_display(&eff_norm).to_string(),
-            prompt: effective_display_prompt.clone(),
-            status: "running".into(),
-            summary: format!("Running on {} ({})...", initial_model, effort_display(&eff_norm)),
-            raw_output: String::new(),
-            duration_ms: 0,
-            created_at: Local::now().format("%H:%M:%S").to_string(),
-            stored_at: stored_path.clone(),
-            attachments: attachment_names,
-        };
-        {
+        // Check if continuing an existing chat thread via `reply_to_id`
+        let (id, resolved_tool, initial_model, resume_conv_id, prior_turns) = {
             let mut list = self.prompts.lock().unwrap();
-            list.insert(0, entry.clone());
-            list.truncate(30);
-            save_persisted_prompts(&list);
-        }
+            if let Some(ref target_id) = reply_to_id {
+                if let Some(pos) = list.iter().position(|p| &p.id == target_id) {
+                    let mut existing = list.remove(pos);
+                    // Backfill turns for legacy single-turn items created before threading
+                    if existing.turns.is_empty() && !existing.prompt.is_empty() {
+                        existing.turns.push(AiChatTurn {
+                            role: "user".into(),
+                            text: existing.prompt.clone(),
+                            summary: existing.prompt.clone(),
+                            attachments: existing.attachments.clone(),
+                            duration_ms: 0,
+                            timestamp: existing.created_at.clone(),
+                        });
+                        if !existing.raw_output.is_empty() || !existing.summary.is_empty() {
+                            existing.turns.push(AiChatTurn {
+                                role: if existing.status == "error" { "error" } else { "assistant" }.into(),
+                                text: if existing.raw_output.is_empty() { existing.summary.clone() } else { existing.raw_output.clone() },
+                                summary: existing.summary.clone(),
+                                attachments: Vec::new(),
+                                duration_ms: existing.duration_ms,
+                                timestamp: existing.created_at.clone(),
+                            });
+                        }
+                    }
+                    let prior = existing.turns.clone();
+                    let r_tool = if tool.eq_ignore_ascii_case("auto") || tool.trim().is_empty() {
+                        existing.tool.clone()
+                    } else {
+                        resolve_prompt_tool(&tool)
+                    };
+                    let r_model = model_opt
+                        .as_deref()
+                        .map(prettify_model_id)
+                        .unwrap_or_else(|| {
+                            if existing.model.is_empty() {
+                                default_model_label(&r_tool)
+                            } else {
+                                existing.model.clone()
+                            }
+                        });
+                    let conv_id = existing.conversation_id.clone();
+
+                    existing.tool = r_tool.clone();
+                    existing.model = r_model.clone();
+                    existing.effort = effort_display(&eff_norm).to_string();
+                    existing.prompt = effective_display_prompt.clone();
+                    existing.status = "running".into();
+                    existing.summary = format!("Replying on {} ({})...", r_model, effort_display(&eff_norm));
+                    existing.created_at = now_str.clone();
+                    if !attachment_names.is_empty() {
+                        existing.attachments.extend(attachment_names.clone());
+                    }
+                    existing.turns.push(AiChatTurn {
+                        role: "user".into(),
+                        text: effective_display_prompt.clone(),
+                        summary: effective_display_prompt.clone(),
+                        attachments: attachment_names.clone(),
+                        duration_ms: 0,
+                        timestamp: now_str.clone(),
+                    });
+                    let tid = existing.id.clone();
+                    list.insert(0, existing);
+                    save_persisted_prompts(&list);
+                    (tid, r_tool, r_model, conv_id, prior)
+                } else {
+                    let tid = format!("prm-{}", chrono::Utc::now().timestamp_millis());
+                    let r_tool = resolve_prompt_tool(&tool);
+                    let r_model = model_opt
+                        .as_deref()
+                        .map(prettify_model_id)
+                        .unwrap_or_else(|| default_model_label(&r_tool));
+                    let entry = AiPromptResult {
+                        id: tid.clone(),
+                        tool: r_tool.clone(),
+                        model: r_model.clone(),
+                        effort: effort_display(&eff_norm).to_string(),
+                        prompt: effective_display_prompt.clone(),
+                        status: "running".into(),
+                        summary: format!("Running on {} ({})...", r_model, effort_display(&eff_norm)),
+                        raw_output: String::new(),
+                        duration_ms: 0,
+                        created_at: now_str.clone(),
+                        stored_at: ai_chat_md_path(&tid).to_string_lossy().to_string(),
+                        attachments: attachment_names.clone(),
+                        conversation_id: None,
+                        turns: vec![AiChatTurn {
+                            role: "user".into(),
+                            text: effective_display_prompt.clone(),
+                            summary: effective_display_prompt.clone(),
+                            attachments: attachment_names,
+                            duration_ms: 0,
+                            timestamp: now_str,
+                        }],
+                    };
+                    list.insert(0, entry);
+                    list.truncate(30);
+                    save_persisted_prompts(&list);
+                    (tid, r_tool, r_model, None, Vec::new())
+                }
+            } else {
+                let tid = format!("prm-{}", chrono::Utc::now().timestamp_millis());
+                let r_tool = resolve_prompt_tool(&tool);
+                let r_model = model_opt
+                    .as_deref()
+                    .map(prettify_model_id)
+                    .unwrap_or_else(|| default_model_label(&r_tool));
+                let entry = AiPromptResult {
+                    id: tid.clone(),
+                    tool: r_tool.clone(),
+                    model: r_model.clone(),
+                    effort: effort_display(&eff_norm).to_string(),
+                    prompt: effective_display_prompt.clone(),
+                    status: "running".into(),
+                    summary: format!("Running on {} ({})...", r_model, effort_display(&eff_norm)),
+                    raw_output: String::new(),
+                    duration_ms: 0,
+                    created_at: now_str.clone(),
+                    stored_at: ai_chat_md_path(&tid).to_string_lossy().to_string(),
+                    attachments: attachment_names.clone(),
+                    conversation_id: None,
+                    turns: vec![AiChatTurn {
+                        role: "user".into(),
+                        text: effective_display_prompt.clone(),
+                        summary: effective_display_prompt.clone(),
+                        attachments: attachment_names,
+                        duration_ms: 0,
+                        timestamp: now_str,
+                    }],
+                };
+                list.insert(0, entry);
+                list.truncate(30);
+                save_persisted_prompts(&list);
+                (tid, r_tool, r_model, None, Vec::new())
+            }
+        };
         self.publish();
 
         let mgr = self.clone();
-        tokio::spawn(async move {
+        let task_id = id.clone();
+        let join = tokio::spawn(async move {
             let started = Instant::now();
             let result = execute_ai_prompt(
                 &mgr,
@@ -266,16 +416,19 @@ impl AiCodingManager {
                 model_opt.as_deref(),
                 &eff_norm,
                 &attachments,
+                resume_conv_id.as_deref(),
+                &prior_turns,
             )
             .await;
             let elapsed = started.elapsed().as_millis() as u64;
+            mgr.running_tasks.lock().unwrap().remove(&task_id);
 
-            let (status, summary, raw_output, used_model, used_effort) = match result {
-                Ok((raw, m, e)) => {
+            let (status, summary, raw_output, used_model, used_effort, new_conv_id) = match result {
+                Ok((raw, m, e, cid)) => {
                     let clean = strip_ansi(&raw);
                     let sum = summarize_ai_output(&clean);
                     let capped_raw = truncate_chars(&clean, 8000);
-                    ("done".to_string(), sum, capped_raw, m, e)
+                    ("done".to_string(), sum, capped_raw, m, e, cid)
                 }
                 Err(err) => (
                     "error".to_string(),
@@ -283,19 +436,31 @@ impl AiCodingManager {
                     err,
                     initial_model,
                     effort_display(&eff_norm).to_string(),
+                    resume_conv_id,
                 ),
             };
 
             let updated_item = {
                 let mut list = mgr.prompts.lock().unwrap();
                 let mut cloned_item = None;
-                if let Some(item) = list.iter_mut().find(|p| p.id == id) {
-                    item.status = status;
-                    item.summary = summary;
-                    item.raw_output = raw_output;
+                if let Some(item) = list.iter_mut().find(|p| p.id == task_id) {
+                    item.status = status.clone();
+                    item.summary = summary.clone();
+                    item.raw_output = raw_output.clone();
                     item.model = used_model;
                     item.effort = used_effort;
                     item.duration_ms = elapsed;
+                    if new_conv_id.is_some() {
+                        item.conversation_id = new_conv_id;
+                    }
+                    item.turns.push(AiChatTurn {
+                        role: if status == "error" { "error" } else { "assistant" }.into(),
+                        text: raw_output,
+                        summary,
+                        attachments: Vec::new(),
+                        duration_ms: elapsed,
+                        timestamp: Local::now().format("%H:%M:%S").to_string(),
+                    });
                     cloned_item = Some(item.clone());
                 }
                 save_persisted_prompts(&list);
@@ -306,6 +471,10 @@ impl AiCodingManager {
             }
             mgr.publish();
         });
+        self.running_tasks
+            .lock()
+            .unwrap()
+            .insert(id, join.abort_handle());
     }
 }
 
@@ -1033,25 +1202,38 @@ fn save_persisted_prompts(prompts: &[AiPromptResult]) {
 fn write_chat_markdown(item: &AiPromptResult) {
     let dir = ai_chats_dir();
     let _ = fs::create_dir_all(&dir);
-    let attach_line = if item.attachments.is_empty() {
-        String::new()
-    } else {
-        format!("- **Attachments:** {}\n", item.attachments.join(", "))
-    };
-    let md = format!(
-        "# OneControll AI Chat ({id})\n\n- **Tool:** {tool}\n- **Model:** {model} ({effort})\n- **Status:** {status} ({dur}ms)\n- **Time:** {ts}\n{attach}\n## Prompt\n\n{prompt}\n\n## Summary\n\n{summary}\n\n## Full Output\n\n{raw}\n",
+    let conv_line = item
+        .conversation_id
+        .as_deref()
+        .map(|c| format!("- **Conversation ID:** `{}`\n", c))
+        .unwrap_or_default();
+    let mut md = format!(
+        "# OneControll AI Chat ({id})\n\n- **Tool:** {tool}\n- **Model:** {model} ({effort})\n- **Status:** {status}\n{conv}\n## Transcript\n\n",
         id = item.id,
         tool = item.tool,
         model = item.model,
         effort = item.effort,
         status = item.status,
-        dur = item.duration_ms,
-        ts = item.created_at,
-        attach = attach_line,
-        prompt = item.prompt,
-        summary = item.summary,
-        raw = item.raw_output,
+        conv = conv_line,
     );
+    if item.turns.is_empty() {
+        md.push_str(&format!("### User ({})\n\n{}\n\n### Assistant\n\n{}\n", item.created_at, item.prompt, item.raw_output));
+    } else {
+        for turn in &item.turns {
+            let heading = match turn.role.as_str() {
+                "user" => format!("### User ({})", turn.timestamp),
+                "error" => format!("### Error ({})", turn.timestamp),
+                _ => format!("### Assistant ({}, {}ms)", turn.timestamp, turn.duration_ms),
+            };
+            md.push_str(&heading);
+            md.push_str("\n\n");
+            if !turn.attachments.is_empty() {
+                md.push_str(&format!("_Attachments: {}_\n\n", turn.attachments.join(", ")));
+            }
+            md.push_str(&turn.text);
+            md.push_str("\n\n");
+        }
+    }
     let _ = fs::write(ai_chat_md_path(&item.id), md);
 }
 
@@ -1094,6 +1276,20 @@ fn augment_prompt_with_attachments(prompt: &str, attachments: &[String]) -> Stri
     s
 }
 
+fn build_context_prompt(prompt: &str, prior_turns: &[AiChatTurn]) -> String {
+    if prior_turns.is_empty() {
+        return prompt.to_string();
+    }
+    let mut s = String::from("Conversation history so far:\n");
+    for t in prior_turns.iter().rev().take(6).rev() {
+        let who = if t.role == "user" { "User" } else { "Assistant" };
+        s.push_str(&format!("{}: {}\n", who, truncate_chars(&t.text, 600)));
+    }
+    s.push_str("\nFollow-up from User:\n");
+    s.push_str(prompt);
+    s
+}
+
 async fn execute_ai_prompt(
     mgr: &AiCodingManager,
     tool: &str,
@@ -1102,7 +1298,9 @@ async fn execute_ai_prompt(
     model: Option<&str>,
     effort: &str,
     attachments: &[String],
-) -> Result<(String, String, String), String> {
+    resume_conv_id: Option<&str>,
+    prior_turns: &[AiChatTurn],
+) -> Result<(String, String, String, Option<String>), String> {
     let eff_label = effort_display(effort).to_string();
     let prompt_with_files = augment_prompt_with_attachments(prompt, attachments);
     match tool {
@@ -1113,18 +1311,20 @@ async fn execute_ai_prompt(
                 .map(prettify_model_id)
                 .unwrap_or_else(read_agy_configured_model);
             let agy_model_flag = model.map(|m| resolve_agy_model_flag(m, effort));
-            let (resp, denied) = run_agy_once(
+            let (resp, denied, conv_id) = run_agy_once(
                 &exe,
                 &prompt_with_files,
                 cwd,
                 agy_model_flag.as_deref(),
                 effort,
+                resume_conv_id,
                 !attachments.is_empty(),
                 false,
             )
             .await?;
+            let effective_cid = conv_id.or_else(|| resume_conv_id.map(str::to_string));
             if let Some(text) = resp {
-                return Ok((text, model_name, eff_label));
+                return Ok((text, model_name, eff_label, effective_cid));
             }
             if !denied.is_empty() {
                 let actions_str = denied.join(", ");
@@ -1141,18 +1341,20 @@ async fn execute_ai_prompt(
                             Some(extra) => format!("{}\n\nAdditional instruction: {}", prompt_with_files, extra),
                             None => prompt_with_files.clone(),
                         };
-                        let (resp2, denied2) = run_agy_once(
+                        let (resp2, denied2, conv_id2) = run_agy_once(
                             &exe,
                             &effective_prompt,
                             cwd,
                             agy_model_flag.as_deref(),
                             effort,
+                            effective_cid.as_deref(),
                             !attachments.is_empty(),
                             true,
                         )
                         .await?;
+                        let final_cid = conv_id2.or(effective_cid);
                         if let Some(text) = resp2 {
-                            return Ok((text, model_name, eff_label));
+                            return Ok((text, model_name, eff_label, final_cid));
                         }
                         if !denied2.is_empty() {
                             return Err(format!("Blocked actions: {}", denied2.join(", ")));
@@ -1173,8 +1375,11 @@ async fn execute_ai_prompt(
             let exe = find_cli_binary(&["claude.exe", "claude.cmd", "claude"])
                 .ok_or_else(|| "Claude Code CLI (claude) not found on PC".to_string())?;
             let mut cmd = tokio::process::Command::new(exe);
-            cmd.args(["-p", &prompt_with_files, "--output-format", "json"])
-                .stdin(Stdio::null())
+            cmd.args(["-p", &prompt_with_files, "--output-format", "json"]);
+            if let Some(cid) = resume_conv_id {
+                cmd.args(["--resume", cid]);
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
@@ -1196,13 +1401,19 @@ async fn execute_ai_prompt(
                         .and_then(|v| v.as_str())
                         .map(prettify_model_id)
                         .unwrap_or_else(|| "Claude".into());
+                    let sid = json
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| resume_conv_id.map(str::to_string));
                     if let Some(res) = json.get("result").and_then(|v| v.as_str()) {
-                        return Ok((res.trim().to_string(), used_model, eff_label));
+                        return Ok((res.trim().to_string(), used_model, eff_label, sid));
                     }
                 }
             }
             if !stdout.is_empty() {
-                Ok((stdout, "Claude".into(), eff_label))
+                Ok((stdout, "Claude".into(), eff_label, resume_conv_id.map(str::to_string)))
             } else {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 Err(if stderr.is_empty() { "Claude returned no output".into() } else { truncate_chars(&stderr, 300) })
@@ -1211,8 +1422,9 @@ async fn execute_ai_prompt(
         "Codex" => {
             let exe = find_cli_binary(&["codex.exe", "codex.cmd", "codex"])
                 .ok_or_else(|| "Codex CLI (codex) not found on PC".to_string())?;
+            let contextual = build_context_prompt(&prompt_with_files, prior_turns);
             let mut cmd = tokio::process::Command::new(exe);
-            cmd.args(["exec", &prompt_with_files])
+            cmd.args(["exec", &contextual])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1229,14 +1441,14 @@ async fn execute_ai_prompt(
                 .map_err(|e| format!("Failed to launch codex: {}", e))?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !stdout.is_empty() {
-                Ok((stdout, "Codex".into(), eff_label))
+                Ok((stdout, "Codex".into(), eff_label, None))
             } else {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 Err(if stderr.is_empty() { "Codex returned no output".into() } else { truncate_chars(&stderr, 300) })
             }
         }
         _ => {
-            // Ollama local HTTP API (supports vision images via base64 `images` field)
+            // Ollama local HTTP API (supports vision images + multi-turn context)
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(90))
                 .build()
@@ -1271,9 +1483,10 @@ async fn execute_ai_prompt(
                     }
                 }
             }
+            let contextual = build_context_prompt(prompt, prior_turns);
             let mut body = json!({
                 "model": selected_model,
-                "prompt": prompt,
+                "prompt": contextual,
                 "stream": false
             });
             if !b64_images.is_empty() {
@@ -1288,7 +1501,7 @@ async fn execute_ai_prompt(
             let json: Value = resp.json().await.map_err(|e| e.to_string())?;
             json.get("response")
                 .and_then(|v| v.as_str())
-                .map(|s| (s.trim().to_string(), selected_model, "Local".into()))
+                .map(|s| (s.trim().to_string(), selected_model, "Local".into(), None))
                 .ok_or_else(|| "Empty Ollama response".to_string())
         }
     }
@@ -1376,9 +1589,10 @@ mod tests {
     #[test]
     fn test_parse_agy_denied_actions_json() {
         let raw = r#"{"conversation_id":"abc","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#;
-        let (resp, denied) = parse_agy_json_output(raw, "").unwrap();
+        let (resp, denied, cid) = parse_agy_json_output(raw, "").unwrap();
         assert!(resp.is_none());
         assert_eq!(denied, vec!["Bash".to_string()]);
+        assert_eq!(cid.as_deref(), Some("abc"));
     }
 }
 
@@ -1388,9 +1602,10 @@ async fn run_agy_once(
     cwd: Option<&str>,
     model: Option<&str>,
     effort: &str,
+    resume_conv_id: Option<&str>,
     has_attachments: bool,
     skip_permissions: bool,
-) -> Result<(Option<String>, Vec<String>), String> {
+) -> Result<(Option<String>, Vec<String>, Option<String>), String> {
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args([
         "-p",
@@ -1404,6 +1619,9 @@ async fn run_agy_once(
         "--mode",
         "auto",
     ]);
+    if let Some(cid) = resume_conv_id {
+        cmd.args(["-r", cid]);
+    }
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
@@ -1444,7 +1662,7 @@ async fn run_agy_once(
 fn parse_agy_json_output(
     stdout: &str,
     stderr: &str,
-) -> Result<(Option<String>, Vec<String>), String> {
+) -> Result<(Option<String>, Vec<String>, Option<String>), String> {
     if let Some(idx) = stdout.find('{') {
         if let Ok(json) = serde_json::from_str::<Value>(&stdout[idx..]) {
             if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
@@ -1452,6 +1670,12 @@ fn parse_agy_json_output(
                     return Err(err.trim().to_string());
                 }
             }
+            let conv_id = json
+                .get("conversation_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let denied: Vec<String> = json
                 .get("denied_actions")
                 .and_then(|v| v.as_array())
@@ -1474,11 +1698,11 @@ fn parse_agy_json_output(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            return Ok((resp, denied));
+            return Ok((resp, denied, conv_id));
         }
     }
     if !stdout.is_empty() {
-        Ok((Some(stdout.to_string()), Vec::new()))
+        Ok((Some(stdout.to_string()), Vec::new(), None))
     } else if !stderr.is_empty() {
         Err(truncate_chars(stderr, 300))
     } else {

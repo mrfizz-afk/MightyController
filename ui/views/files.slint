@@ -1,34 +1,111 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { FileTransferItem } from "../models.slint";
-import { SurfacePanel, ActionButton, SectionHeader, EmptyState } from "../components.slint";
+import { FileTransferItem, PhoneFileItem } from "../models.slint";
+import { SurfacePanel, ActionButton, TextField, EmptyState } from "../components.slint";
 import { IconFolder } from "../icons.slint";
+
+component PillButton inherits Rectangle {
+    in property <string> label;
+    in property <string> variant: "secondary"; // "primary" | "secondary" | "ghost" | "danger" | "active"
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 28px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled ? 1.0 : 0.42;
+    background: !root.enabled ? Theme.bg-elevated :
+        (root.variant == "primary" ? (ta.pressed ? Theme.accent : (ta.has-hover ? Theme.accent-hover : Theme.accent)) :
+        (root.variant == "active" ? Theme.accent-muted :
+        (root.variant == "danger" ? (ta.has-hover ? #451C21 : Theme.danger-bg) :
+        (root.variant == "ghost" ? (ta.has-hover ? Theme.bg-hover : transparent) :
+        (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated)))));
+    border-width: (root.variant == "primary" || root.variant == "ghost") ? 0px : 1px;
+    border-color: root.variant == "active" ? Theme.accent-border :
+                  (root.variant == "danger" ? Theme.danger-border : Theme.border-subtle);
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.variant == "primary" ? Theme.text-on-accent :
+                   (root.variant == "active" ? Theme.accent :
+                   (root.variant == "danger" ? Theme.danger : Theme.text-primary));
+        }
+    }
+}
 
 export component FilesView inherits ScrollView {
     in property <string> download-dir;
     in property <[FileTransferItem]> transfers;
 
+    // Phone Storage Explorer state
+    in property <bool> phone-connected: false;
+    in property <string> phone-current-path: "/storage/emulated/0";
+    in property <bool> phone-can-go-up: false;
+    in property <bool> phone-permission-needed: false;
+    in property <string> phone-fs-status: "Connect a phone to browse phone storage";
+    in property <string> phone-clipboard-label: "";
+    in property <[PhoneFileItem]> phone-files;
+
+    // Local UI state
+    in-out property <string> filter-text: "";
+    in-out property <bool> show-mkdir-bar: false;
+    in-out property <string> new-folder-name: "";
+    in-out property <string> selected-path: "";
+    in-out property <string> selected-name: "";
+    in-out property <bool> selected-is-dir: false;
+    in-out property <string> rename-target-path: "";
+    in-out property <string> rename-text: "";
+
     callback open-download-folder();
     callback clear-transfer-history();
+    callback phone-fs-open(string);
+    callback phone-fs-up();
+    callback phone-fs-refresh();
+    callback phone-fs-search(string);
+    callback phone-fs-mkdir(string);
+    callback phone-fs-rename(string, string);
+    callback phone-fs-copy(string, string);
+    callback phone-fs-move(string, string);
+    callback phone-fs-paste();
+    callback phone-fs-clear-clipboard();
+    callback phone-fs-delete(string);
+    callback phone-fs-download(string);
+    callback phone-fs-send-pc-file();
+    callback phone-fs-request-permission();
 
     VerticalLayout {
         padding: Theme.space-xl;
         spacing: Theme.space-lg;
         alignment: start;
 
+        // Page header
         HorizontalLayout {
             alignment: space-between;
 
             VerticalLayout {
                 spacing: 4px;
                 Text {
-                    text: "Local File Share";
+                    text: "File Share";
                     color: Theme.text-primary;
                     font-size: Theme.font-xl;
                     font-weight: 600;
                 }
                 Text {
-                    text: "Transfer files directly between your phone and PC over local Wi-Fi.";
+                    text: "Browse and manage your phone storage directly from Windows, or transfer files over local Wi-Fi.";
                     color: Theme.text-secondary;
                     font-size: Theme.font-sm;
                 }
@@ -41,74 +118,716 @@ export component FilesView inherits ScrollView {
                 VerticalLayout {
                     alignment: center;
                     ActionButton {
-                        label: "Open Folder";
-                        variant: "primary";
+                        label: "Open PC Folder";
+                        variant: "secondary";
                         clicked => { root.open-download-folder(); }
                     }
                 }
-
-                if root.transfers.length > 0 : VerticalLayout {
-                    alignment: center;
-                    ActionButton {
-                        label: "Clear History";
-                        variant: "ghost";
-                        clicked => { root.clear-transfer-history(); }
-                    }
-                }
             }
         }
 
-        // Destination folder bar
-        SurfacePanel {
-            HorizontalLayout {
-                padding: Theme.space-md;
-                padding-left: Theme.space-lg;
-                padding-right: Theme.space-lg;
-                spacing: 12px;
-
-                VerticalLayout {
-                    alignment: center;
-                    IconFolder { icon-color: Theme.accent; }
-                }
-
-                VerticalLayout {
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: "Shared directory";
-                        color: Theme.text-muted;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: root.download-dir;
-                        color: Theme.text-primary;
-                        font-size: Theme.font-sm;
-                        font-family: "Consolas";
-                        overflow: elide;
-                    }
-                }
-            }
-        }
-
-        // Transfers list
+        // Main Phone Storage Explorer panel
         SurfacePanel {
             VerticalLayout {
                 padding: Theme.space-lg;
                 spacing: Theme.space-md;
 
-                SectionHeader {
-                    title: "Transfers";
-                    subtitle: "Files uploaded from your phone are saved to the shared directory above.";
+                // Explorer title + primary toolbar
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-md;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text {
+                            text: "Phone Storage";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-md;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            height: 22px;
+                            border-radius: Theme.radius-pill;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            y: (parent.height - self.height) / 2;
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                Text {
+                                    text: root.phone-fs-status;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    font-family: "Consolas";
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        PillButton {
+                            label: "Up";
+                            enabled: root.phone-connected && root.phone-can-go-up;
+                            clicked => {
+                                root.selected-path = "";
+                                root.phone-fs-up();
+                            }
+                        }
+                        PillButton {
+                            label: "Refresh";
+                            enabled: root.phone-connected;
+                            clicked => { root.phone-fs-refresh(); }
+                        }
+                        PillButton {
+                            label: root.show-mkdir-bar ? "Close" : "+ Folder";
+                            variant: root.show-mkdir-bar ? "active" : "secondary";
+                            enabled: root.phone-connected;
+                            clicked => { root.show-mkdir-bar = !root.show-mkdir-bar; }
+                        }
+                        PillButton {
+                            label: "Send File to Phone";
+                            variant: "primary";
+                            enabled: root.phone-connected;
+                            clicked => { root.phone-fs-send-pc-file(); }
+                        }
+                    }
                 }
 
-                if root.transfers.length == 0 : EmptyState {
-                    title: "No transfers yet";
-                    description: "Send any file from your Android device over Wi-Fi, or place files in the shared folder to download them on your phone.";
+                // All Files Access warning callout (fixes empty folders on Android 11+)
+                if root.phone-connected && root.phone-permission-needed : Rectangle {
+                    height: 50px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.warning-bg;
+                    border-width: 1px;
+                    border-color: #5A3F13;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "All Files Access is needed on your phone";
+                                color: #FCD34D;
+                                font-size: Theme.font-sm;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Android hides files inside folders until OneControll has All Files Access.";
+                                color: #E2C686;
+                                font-size: Theme.font-xs;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            PillButton {
+                                label: "Grant Access on Phone";
+                                variant: "primary";
+                                clicked => { root.phone-fs-request-permission(); }
+                            }
+                        }
+                    }
+                }
+
+                // Quick folder shortcuts + filter bar
+                if root.phone-connected : HorizontalLayout {
+                    spacing: Theme.space-md;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        PillButton {
+                            label: "Internal";
+                            variant: root.phone-current-path == "/storage/emulated/0" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0");
+                            }
+                        }
+                        PillButton {
+                            label: "DCIM";
+                            variant: root.phone-current-path == "/storage/emulated/0/DCIM" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0/DCIM");
+                            }
+                        }
+                        PillButton {
+                            label: "Download";
+                            variant: root.phone-current-path == "/storage/emulated/0/Download" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0/Download");
+                            }
+                        }
+                        PillButton {
+                            label: "Pictures";
+                            variant: root.phone-current-path == "/storage/emulated/0/Pictures" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0/Pictures");
+                            }
+                        }
+                        PillButton {
+                            label: "Documents";
+                            variant: root.phone-current-path == "/storage/emulated/0/Documents" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0/Documents");
+                            }
+                        }
+                        PillButton {
+                            label: "Music";
+                            variant: root.phone-current-path == "/storage/emulated/0/Music" ? "active" : "secondary";
+                            clicked => {
+                                root.selected-path = "";
+                                root.filter-text = "";
+                                root.phone-fs-open("/storage/emulated/0/Music");
+                            }
+                        }
+                    }
+                }
+
+                // Address + Filter bar
+                if root.phone-connected : HorizontalLayout {
+                    spacing: Theme.space-sm;
+
+                    Rectangle {
+                        horizontal-stretch: 2;
+                        height: 34px;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-canvas;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: start;
+                            Text {
+                                text: root.phone-current-path;
+                                color: Theme.accent;
+                                font-size: Theme.font-xs;
+                                font-family: "Consolas";
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    TextField {
+                        text <=> root.filter-text;
+                        placeholder: "Filter folder...";
+                        horizontal-stretch: 1;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        PillButton {
+                            label: "Filter";
+                            variant: "secondary";
+                            clicked => { root.phone-fs-search(root.filter-text); }
+                        }
+                    }
+
+                    if root.filter-text != "" : VerticalLayout {
+                        alignment: center;
+                        PillButton {
+                            label: "Clear";
+                            variant: "ghost";
+                            clicked => {
+                                root.filter-text = "";
+                                root.phone-fs-search("");
+                            }
+                        }
+                    }
+                }
+
+                // Inline New Folder bar (shown only when toggled)
+                if root.phone-connected && root.show-mkdir-bar : Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+
+                    HorizontalLayout {
+                        padding: 6px;
+                        padding-left: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "New folder";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        TextField {
+                            text <=> root.new-folder-name;
+                            placeholder: "Folder name...";
+                            horizontal-stretch: 1;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            PillButton {
+                                label: "Create";
+                                variant: "primary";
+                                enabled: root.new-folder-name != "";
+                                clicked => {
+                                    root.phone-fs-mkdir(root.new-folder-name);
+                                    root.new-folder-name = "";
+                                    root.show-mkdir-bar = false;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Clipboard Paste banner
+                if root.phone-clipboard-label != "" : Rectangle {
+                    height: 40px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.accent-muted;
+                    border-width: 1px;
+                    border-color: Theme.accent-border;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        alignment: space-between;
+
+                        Text {
+                            text: root.phone-clipboard-label;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                PillButton {
+                                    label: "Paste Here";
+                                    variant: "primary";
+                                    clicked => { root.phone-fs-paste(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                PillButton {
+                                    label: "Cancel";
+                                    variant: "ghost";
+                                    clicked => { root.phone-fs-clear-clipboard(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Inline Rename bar
+                if root.rename-target-path != "" : Rectangle {
+                    height: 46px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.accent-border;
+
+                    HorizontalLayout {
+                        padding: 6px;
+                        padding-left: 12px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "Rename";
+                            color: Theme.accent;
+                            font-size: Theme.font-xs;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        TextField {
+                            text <=> root.rename-text;
+                            placeholder: "New name...";
+                            horizontal-stretch: 1;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            PillButton {
+                                label: "Save";
+                                variant: "primary";
+                                enabled: root.rename-text != "";
+                                clicked => {
+                                    root.phone-fs-rename(root.rename-target-path, root.rename-text);
+                                    root.rename-target-path = "";
+                                    root.rename-text = "";
+                                    root.selected-path = "";
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            PillButton {
+                                label: "Cancel";
+                                variant: "ghost";
+                                clicked => {
+                                    root.rename-target-path = "";
+                                    root.rename-text = "";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Contextual action bar for the currently selected file/folder
+                if root.phone-connected && root.selected-path != "" && root.rename-target-path == "" : Rectangle {
+                    height: 42px;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-strong;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: root.selected-name;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if root.selected-is-dir : PillButton {
+                                        label: "Open";
+                                        variant: "primary";
+                                        clicked => {
+                                            root.filter-text = "";
+                                            root.phone-fs-open(root.selected-path);
+                                            root.selected-path = "";
+                                        }
+                                    }
+                                    if !root.selected-is-dir : PillButton {
+                                        label: "Save to PC";
+                                        variant: "primary";
+                                        clicked => { root.phone-fs-download(root.selected-path); }
+                                    }
+                                    PillButton {
+                                        label: "Rename";
+                                        clicked => {
+                                            root.rename-target-path = root.selected-path;
+                                            root.rename-text = root.selected-name;
+                                        }
+                                    }
+                                    PillButton {
+                                        label: "Copy";
+                                        clicked => { root.phone-fs-copy(root.selected-path, root.selected-name); }
+                                    }
+                                    PillButton {
+                                        label: "Move";
+                                        clicked => { root.phone-fs-move(root.selected-path, root.selected-name); }
+                                    }
+                                    PillButton {
+                                        label: "Delete";
+                                        variant: "danger";
+                                        clicked => {
+                                            root.phone-fs-delete(root.selected-path);
+                                            root.selected-path = "";
+                                        }
+                                    }
+                                    PillButton {
+                                        label: "×";
+                                        variant: "ghost";
+                                        clicked => { root.selected-path = ""; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Empty states
+                if !root.phone-connected : EmptyState {
+                    title: "No phone connected";
+                    description: "Connect your Android phone over USB or Wi-Fi to browse storage, download files, or send files from this PC.";
+                }
+
+                if root.phone-connected && root.phone-files.length == 0 : EmptyState {
+                    title: root.phone-permission-needed ? "Permission required to view files" : "This folder is empty";
+                    description: root.phone-permission-needed ?
+                        "Click 'Grant Access on Phone' above, turn on All Files Access for OneControll, then click Refresh." :
+                        "No files or folders match here. Use 'Send File to Phone' or '+ Folder' to add items.";
+                }
+
+                // Single-surface clean file table (no nested bordered cards per row)
+                if root.phone-connected && root.phone-files.length > 0 : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-canvas;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        // Table header
+                        Rectangle {
+                            height: 30px;
+                            background: Theme.bg-rail;
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: "TYPE";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    width: 44px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "NAME";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "SIZE";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    width: 76px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "ACTION";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    width: 82px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        for item in root.phone-files : Rectangle {
+                            height: 42px;
+                            background: root.selected-path == item.path ? Theme.accent-muted :
+                                        (row-ta.has-hover ? Theme.bg-hover : transparent);
+
+                            // Hairline top divider
+                            Rectangle {
+                                y: 0px;
+                                width: 100%;
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    if (item.is-dir) {
+                                        root.selected-path = "";
+                                        root.filter-text = "";
+                                        root.phone-fs-open(item.path);
+                                    } else {
+                                        root.selected-path = item.path;
+                                        root.selected-name = item.name;
+                                        root.selected-is-dir = item.is-dir;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 12px;
+
+                                // Kind badge
+                                VerticalLayout {
+                                    alignment: center;
+                                    width: 44px;
+                                    Rectangle {
+                                        height: 20px;
+                                        width: 40px;
+                                        border-radius: 4px;
+                                        background: item.is-dir ? Theme.accent-muted : Theme.bg-elevated;
+                                        border-width: 1px;
+                                        border-color: item.is-dir ? Theme.accent-border : Theme.border-subtle;
+
+                                        Text {
+                                            text: item.is-dir ? "DIR" :
+                                                  (item.kind == "image" ? "IMG" :
+                                                  (item.kind == "video" ? "VID" :
+                                                  (item.kind == "audio" ? "AUD" :
+                                                  (item.kind == "doc" ? "DOC" :
+                                                  (item.kind == "archive" ? "ZIP" :
+                                                  (item.kind == "code" ? "CODE" : "FILE"))))));
+                                            color: item.is-dir ? Theme.accent : Theme.text-secondary;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            font-family: "Consolas";
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // Name
+                                Text {
+                                    text: item.name;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-sm;
+                                    font-weight: item.is-dir ? 600 : 400;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+
+                                // Size
+                                Text {
+                                    text: item.is-dir ? "Folder" : item.size-label;
+                                    color: Theme.text-muted;
+                                    font-size: Theme.font-xs;
+                                    font-family: "Consolas";
+                                    width: 76px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+
+                                // Quick action button
+                                VerticalLayout {
+                                    alignment: center;
+                                    width: 82px;
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 4px;
+                                        if item.is-dir : PillButton {
+                                            label: "Select";
+                                            variant: "ghost";
+                                            clicked => {
+                                                root.selected-path = item.path;
+                                                root.selected-name = item.name;
+                                                root.selected-is-dir = true;
+                                            }
+                                        }
+                                        if !item.is-dir : PillButton {
+                                            label: "Save";
+                                            variant: (row-ta.has-hover || root.selected-path == item.path) ? "primary" : "secondary";
+                                            clicked => { root.phone-fs-download(item.path); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact PC Shared Directory & Transfers panel
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-md;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        horizontal-stretch: 1;
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconFolder { icon-color: Theme.accent; }
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "PC Download Directory & Transfers";
+                                color: Theme.text-primary;
+                                font-size: Theme.font-md;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.download-dir;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                font-family: "Consolas";
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    if root.transfers.length > 0 : VerticalLayout {
+                        alignment: center;
+                        PillButton {
+                            label: "Clear History";
+                            variant: "ghost";
+                            clicked => { root.clear-transfer-history(); }
+                        }
+                    }
+                }
+
+                if root.transfers.length == 0 : Text {
+                    text: "No transfers yet. Click 'Save' on any phone file above or upload from the Android app.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-sm;
                 }
 
                 for file in root.transfers : Rectangle {
-                    height: 60px;
+                    height: 54px;
                     border-radius: Theme.radius-sm;
                     background: Theme.bg-canvas;
                     border-width: 1px;
@@ -164,7 +883,6 @@ export component FilesView inherits ScrollView {
                             }
                         }
 
-                        // Progress bar
                         Rectangle {
                             height: 4px;
                             border-radius: 2px;

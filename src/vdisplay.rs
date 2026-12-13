@@ -439,19 +439,80 @@ impl VirtualDisplayManager {
         ScreenStreamer::monitor_count()
     }
 
-    /// Triggers silent installation of Parsec Virtual Display Driver via winget.
-    pub fn install_driver_async() {
-        thread::spawn(|| {
-            let _ = std::process::Command::new("winget")
-                .args([
-                    "install",
-                    "--id",
-                    "Parsec.ParsecVDD",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                ])
-                .status();
+    /// Installs Parsec VDD if missing, OR automatically repairs/restarts it (elevated UAC
+    /// Disable -> Enable / pnputil /restart-device) if it is already installed in an Error/Disabled
+    /// state (e.g. Code 43 CM_PROB_FAILED_POST_START). Calls `on_done(is_ready)` when finished.
+    pub fn install_or_repair_driver_async<F>(on_done: F)
+    where
+        F: Fn(bool) + Send + 'static,
+    {
+        thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+                // 1. Check whether Parsec Virtual Display Adapter is already present in PnP
+                let check_ps = r#"
+$d = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like '*Parsec Virtual Display*' } | Select-Object -First 1
+if ($d) { Write-Output "$($d.Status)|$($d.InstanceId)" }
+"#;
+                let existing = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", check_ps])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+
+                if !existing.is_empty() {
+                    // Driver is already on the PC (likely Status=Error / CM_PROB_FAILED_POST_START or Disabled) -> repair/restart it!
+                    let repair_cmd = r#"
+$devs = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like '*Parsec Virtual Display*' }
+foreach ($d in $devs) {
+    Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 700
+    Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 700
+    pnputil /restart-device "$($d.InstanceId)" | Out-Null
+}
+"#;
+                    let launcher = format!(
+                        "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',@'\n{}\n'@",
+                        repair_cmd
+                    );
+                    let _ = std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-Command", &launcher])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                } else {
+                    // Not installed yet -> install via winget
+                    let _ = std::process::Command::new("winget")
+                        .args([
+                            "install",
+                            "--id",
+                            "Parsec.ParsecVDD",
+                            "--silent",
+                            "--accept-package-agreements",
+                            "--accept-source-agreements",
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status();
+                }
+
+                thread::sleep(Duration::from_millis(800));
+                let ready = if let Ok(h) = win::open_vdd_handle() {
+                    win::close_handle(h);
+                    true
+                } else {
+                    false
+                };
+                on_done(ready);
+            }
+            #[cfg(not(windows))]
+            {
+                on_done(false);
+            }
         });
     }
 }

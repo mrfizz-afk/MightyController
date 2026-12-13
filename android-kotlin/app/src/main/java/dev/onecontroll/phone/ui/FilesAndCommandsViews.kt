@@ -3,6 +3,10 @@ package dev.onecontroll.phone.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -16,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.*
@@ -25,6 +30,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -185,6 +193,63 @@ fun FilesScreen(client: OneControllClient) {
                     modifier = Modifier.size(40.dp)
                 ) {
                     Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = OneColors.Accent, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+
+        // Allow PC to browse all phone storage (Android 11+) — auto-refresh on resume
+        var hasAllFiles by remember { mutableStateOf(client.hasAllFilesAccess()) }
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner) {
+            val obs = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    val nowHas = client.hasAllFilesAccess()
+                    if (nowHas && !hasAllFiles) {
+                        client.refreshLastPhoneFs()
+                    }
+                    hasAllFiles = nowHas
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(obs)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFiles) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.SurfaceHigh,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("PC Phone Explorer", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                        Text("Allow All Files Access so your PC can browse & manage phone storage", fontSize = 11.sp, color = OneColors.TextSecondary)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            }.onFailure {
+                                val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(fallback)
+                            }
+                            hasAllFiles = client.hasAllFilesAccess()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Allow", fontSize = 12.sp)
+                    }
                 }
             }
         }
@@ -682,7 +747,7 @@ fun FilesScreen(client: OneControllClient) {
                         clipboardMode = "copy"
                         showNotice("Navigate to target folder & tap Paste Here")
                     }
-                    ActionRow("Move (Cut)", Icons.Outlined.DriveFileMove) {
+                    ActionRow("Move (Cut)", Icons.AutoMirrored.Outlined.DriveFileMove) {
                         menuEntry = null
                         clipboardPaths = listOf(entry.path)
                         clipboardMode = "move"

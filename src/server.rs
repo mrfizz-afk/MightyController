@@ -9,7 +9,7 @@ use crate::media::MediaReceiver;
 use crate::pairing;
 use crate::protocol::{
     ClientMessage, ClipboardEntry, DiscoveryReply, NotificationItem, PairRequest, PairResponse,
-    PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
+    PhoneFsEntry, PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
 };
 use crate::screen::ScreenStreamer;
 use crate::stats::{self, StatsMonitor};
@@ -51,6 +51,19 @@ pub struct ActivityRecord {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PhoneFsState {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub query: String,
+    pub entries: Vec<PhoneFsEntry>,
+    pub permission_needed: bool,
+    pub status: String,
+    pub loading: bool,
+    pub clipboard_mode: String,
+    pub clipboard_paths: Vec<String>,
+}
+
 pub struct HostState {
     pub pc_name: String,
     pub lan_ip: String,
@@ -72,11 +85,78 @@ pub struct HostState {
     pub vdisplay: VirtualDisplayManager,
     pub desktop2_isolated_input: std::sync::atomic::AtomicBool,
     pub clipboard_tx: broadcast::Sender<String>,
+    pub phone_fs: Mutex<PhoneFsState>,
+    pub phone_fs_tx: broadcast::Sender<ServerMessage>,
     pub server_running: std::sync::atomic::AtomicBool,
     pub ui_notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl HostState {
+    pub fn request_phone_fs_list(&self, path: String, query: String) {
+        let req_id = format!("pfs-{}", chrono::Utc::now().timestamp_millis());
+        {
+            let mut fs = self.phone_fs.lock().unwrap();
+            fs.loading = true;
+            fs.query = query.clone();
+            if !path.is_empty() {
+                fs.current_path = path.clone();
+            }
+            fs.status = "Loading phone folder...".into();
+        }
+        let target_path = if path.is_empty() {
+            "/storage/emulated/0".to_string()
+        } else {
+            path
+        };
+        let sent = self
+            .phone_fs_tx
+            .send(ServerMessage::PhoneFsList {
+                req_id,
+                path: target_path,
+                query,
+            })
+            .is_ok();
+        if !sent {
+            let mut fs = self.phone_fs.lock().unwrap();
+            fs.loading = false;
+            fs.status = "Connect a phone first to browse phone storage".into();
+        }
+        (self.ui_notify)();
+    }
+
+    pub fn request_phone_fs_op(
+        &self,
+        op: &str,
+        path: String,
+        new_name: String,
+        sources: Vec<String>,
+        dest_dir: String,
+    ) {
+        let req_id = format!("pfsop-{}", chrono::Utc::now().timestamp_millis());
+        {
+            let mut fs = self.phone_fs.lock().unwrap();
+            fs.loading = true;
+            fs.status = format!("Running {} on phone...", op);
+        }
+        let sent = self
+            .phone_fs_tx
+            .send(ServerMessage::PhoneFsOp {
+                req_id,
+                op: op.to_string(),
+                path,
+                new_name,
+                sources,
+                dest_dir,
+            })
+            .is_ok();
+        if !sent {
+            let mut fs = self.phone_fs.lock().unwrap();
+            fs.loading = false;
+            fs.status = "No phone connected".into();
+        }
+        (self.ui_notify)();
+    }
+
     pub fn log_activity(&self, category: &str, message: impl Into<String>) {
         let mut list = self.activity.lock().unwrap();
         list.insert(
@@ -432,7 +512,18 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
     let mut usb_rx = state.usb_watchdog.rx.clone();
     let mut clip_hist_rx = state.clipboard_history_tx.subscribe();
     let mut notif_rx = state.notifications_tx.subscribe();
+    let mut phone_fs_rx = state.phone_fs_tx.subscribe();
     let mut input_ctrl = InputController::new().ok();
+
+    // Auto-load phone storage root as soon as phone connects
+    let init_fs = ServerMessage::PhoneFsList {
+        req_id: format!("pfs-init-{}", chrono::Utc::now().timestamp_millis()),
+        path: "/storage/emulated/0".into(),
+        query: String::new(),
+    };
+    if let Ok(json) = serde_json::to_string(&init_fs) {
+        let _ = sender.send(Message::Text(json.into())).await;
+    }
     // Flow control: allow at most 2 screen frames in flight so TCP buffers never build multi-second lag
     let mut in_flight_frames: u32 = 0;
 
@@ -550,6 +641,13 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
                     }
                 }
             }
+            Ok(fs_msg) = phone_fs_rx.recv() => {
+                if let Ok(json) = serde_json::to_string(&fs_msg) {
+                    if sender.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
             Ok(()) = frame_rx.changed(), if in_flight_frames < 4 => {
                 if state.screen.active.load(Ordering::Relaxed) {
                     let frame = frame_rx.borrow_and_update().clone();
@@ -570,6 +668,12 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
     state.media.vcam.set_stream_active(false);
     state.stats.active.store(false, Ordering::Relaxed);
     *state.connected_device.lock().unwrap() = None;
+    {
+        let mut fs = state.phone_fs.lock().unwrap();
+        fs.entries.clear();
+        fs.loading = false;
+        fs.status = "Connect a phone to browse phone storage".into();
+    }
     state.log_activity("Connect", format!("{} disconnected", device.name));
 }
 
@@ -965,12 +1069,31 @@ fn handle_client_message(
             }
         }
         ClientMessage::InstallVirtualDisplay => {
-            VirtualDisplayManager::install_driver_async();
-            state.log_activity("Display", "Installing Parsec Virtual Display Driver via winget...");
+            let st_bg = state.clone();
+            VirtualDisplayManager::install_or_repair_driver_async(move |ready| {
+                let msg = if ready {
+                    "Virtual Display Driver is ready! You can enable Desktop 2 now."
+                } else {
+                    "Driver repair finished, but Windows still reports an adapter error — try rebooting PC or disabling MuMu Virtual Display in Device Manager."
+                };
+                st_bg.log_activity("Display", msg);
+                let _ = st_bg.phone_fs_tx.send(ServerMessage::Desktop2Status {
+                    driver_installed: ready,
+                    virtual_active: st_bg.vdisplay.is_active(),
+                    monitor_count: ScreenStreamer::monitor_count(),
+                    isolated_input: st_bg.desktop2_isolated_input.load(Ordering::Relaxed),
+                });
+                let _ = st_bg.phone_fs_tx.send(ServerMessage::CommandResult {
+                    command_id: "install_vdd".into(),
+                    ok: ready,
+                    message: msg.into(),
+                });
+            });
+            state.log_activity("Display", "Installing / repairing Parsec Virtual Display Driver...");
             Some(ServerMessage::CommandResult {
                 command_id: "install_vdd".into(),
                 ok: true,
-                message: "Installing Virtual Display Driver on PC (may prompt UAC)...".into(),
+                message: "Installing / repairing Virtual Display Driver on PC (accept UAC prompt)...".into(),
             })
         }
         ClientMessage::RunCommand { command_id } => {
@@ -1234,11 +1357,30 @@ fn handle_client_message(
             model,
             effort,
             attachments,
+            reply_to_id,
         } => {
             state.log_activity("AI", format!("Prompt ({}): {}", tool, prompt));
-            state
-                .ai_coding
-                .spawn_ai_prompt(tool, prompt, cwd, model, effort, attachments);
+            state.ai_coding.spawn_ai_prompt(
+                tool,
+                prompt,
+                cwd,
+                model,
+                effort,
+                attachments,
+                reply_to_id,
+            );
+            let snap = state.ai_coding.snapshot();
+            Some(ServerMessage::AiCoding {
+                sessions: snap.sessions,
+                approvals: snap.approvals,
+                prompts: snap.prompts,
+                hooks_status: snap.hooks_status,
+                available_models: snap.available_models,
+            })
+        }
+        ClientMessage::StopAiPrompt { id } => {
+            state.ai_coding.stop_prompt(&id);
+            state.log_activity("AI", format!("Stopped prompt {}", id));
             let snap = state.ai_coding.snapshot();
             Some(ServerMessage::AiCoding {
                 sessions: snap.sessions,
@@ -1346,6 +1488,81 @@ fn handle_client_message(
         ClientMessage::RequestNotifications => Some(ServerMessage::Notifications {
             items: state.notifications.lock().unwrap().clone(),
         }),
+        ClientMessage::PhoneFsListResult {
+            path,
+            parent,
+            entries,
+            permission_needed,
+            error,
+            ..
+        } => {
+            {
+                let mut fs = state.phone_fs.lock().unwrap();
+                fs.current_path = path;
+                fs.parent_path = parent;
+                fs.entries = entries;
+                fs.permission_needed = permission_needed;
+                fs.loading = false;
+                fs.status = if let Some(err) = error {
+                    err
+                } else if permission_needed {
+                    "Grant 'All Files Access' on phone to browse all folders".into()
+                } else {
+                    format!("{} item(s)", fs.entries.len())
+                };
+            }
+            (state.ui_notify)();
+            None
+        }
+        ClientMessage::PhoneFsOpResult { ok, message, .. } => {
+            let (cur_path, cur_query) = {
+                let mut fs = state.phone_fs.lock().unwrap();
+                fs.loading = false;
+                fs.status = message.clone();
+                (fs.current_path.clone(), fs.query.clone())
+            };
+            state.log_activity("PhoneFS", message);
+            if ok && !cur_path.is_empty() {
+                state.request_phone_fs_list(cur_path, cur_query);
+            } else {
+                (state.ui_notify)();
+            }
+            None
+        }
+        ClientMessage::RefreshWirelessBatteries => {
+            state.stats.trigger_wireless_refresh();
+            None
+        }
+        ClientMessage::SetWirelessDevicePref {
+            key,
+            alias,
+            hidden,
+            alert_threshold,
+        } => {
+            state
+                .stats
+                .wireless
+                .set_device_pref(&key, alias, hidden, alert_threshold);
+            state.stats.trigger_wireless_refresh();
+            None
+        }
+        ClientMessage::SetWirelessAlertSettings {
+            default_threshold,
+            warn_10_5,
+            notify_full,
+        } => {
+            state
+                .stats
+                .wireless
+                .set_alert_settings(default_threshold, warn_10_5, notify_full);
+            state.stats.trigger_wireless_refresh();
+            None
+        }
+        ClientMessage::ClearWirelessHistory { key } => {
+            state.stats.wireless.clear_history(key.as_deref());
+            state.stats.trigger_wireless_refresh();
+            None
+        }
     }
 }
 

@@ -14,6 +14,7 @@ const SHM_HEADER_SIZE: usize = 20; // seq(4) + width(4) + height(4) + active(4) 
 const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + NV12_SIZE * 2; // Double-buffered (zero flicker!)
 const SHM_FILE_PATH: &str = r"C:\ProgramData\OneControll\cam_shm.bin";
 const VCAM_CLSID: &str = "{7E4A91B2-5C3D-4F18-9A62-1D8E3B5F7A21}";
+const VCAM_DSHOW_CLSID: &str = "{8F5B02C3-6D4E-4A29-8B73-2E9F4C6A8B32}";
 
 #[repr(C)]
 struct IMFVirtualCameraVtbl {
@@ -201,35 +202,51 @@ impl VirtualCamController {
     }
 
     pub fn is_dll_registered() -> bool {
+        Self::is_clsid_registered(VCAM_CLSID)
+    }
+
+    pub fn is_dshow_dll_registered() -> bool {
+        Self::is_clsid_registered(VCAM_DSHOW_CLSID)
+    }
+
+    fn is_clsid_registered(clsid: &str) -> bool {
         Command::new("reg")
             .args([
                 "query",
-                &format!(r"HKLM\SOFTWARE\Classes\CLSID\{}\InprocServer32", VCAM_CLSID),
+                &format!(r"HKLM\SOFTWARE\Classes\CLSID\{}\InprocServer32", clsid),
             ])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
 
-    pub fn find_vcam_dll() -> Option<PathBuf> {
+    fn find_dll_by_name(file_name: &str) -> Option<PathBuf> {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let candidate = dir.join("onecontroll_vcam.dll");
+                let candidate = dir.join(file_name);
                 if candidate.exists() {
                     return Some(candidate);
                 }
             }
         }
-        let fallback = PathBuf::from(r"target\release\onecontroll_vcam.dll");
+        let fallback = PathBuf::from(r"target\release").join(file_name);
         if fallback.exists() {
-            return Some(fs::canonicalize(fallback).unwrap_or_else(|_| PathBuf::from(r"target\release\onecontroll_vcam.dll")));
+            return Some(fs::canonicalize(&fallback).unwrap_or(fallback));
         }
         None
     }
 
-    pub fn register_dll_elevated() -> Result<(), String> {
-        let dll = Self::find_vcam_dll()
-            .ok_or_else(|| "onecontroll_vcam.dll not found next to one-controll.exe".to_string())?;
+    pub fn find_vcam_dll() -> Option<PathBuf> {
+        Self::find_dll_by_name("onecontroll_vcam.dll")
+    }
+
+    pub fn find_dshow_vcam_dll() -> Option<PathBuf> {
+        Self::find_dll_by_name("onecontroll_vcam_dshow.dll")
+    }
+
+    fn register_specific_dll_elevated(dll_name: &str, clsid: &str) -> Result<(), String> {
+        let dll = Self::find_dll_by_name(dll_name)
+            .ok_or_else(|| format!("{} not found next to one-controll.exe", dll_name))?;
         let dll_str = dll.to_string_lossy().replace('\'', "''");
         let ps = format!(
             "Start-Process regsvr32.exe -ArgumentList '/s','\"{}\"' -Verb RunAs -Wait",
@@ -239,10 +256,28 @@ impl VirtualCamController {
             .args(["-NoProfile", "-Command", &ps])
             .status()
             .map_err(|e| format!("Failed to invoke regsvr32: {}", e))?;
-        if status.success() && Self::is_dll_registered() {
+        if status.success() && Self::is_clsid_registered(clsid) {
             Ok(())
         } else {
             Err("Virtual camera DLL registration was cancelled or failed.".into())
+        }
+    }
+
+    pub fn register_dll_elevated() -> Result<(), String> {
+        Self::register_specific_dll_elevated("onecontroll_vcam.dll", VCAM_CLSID)
+    }
+
+    pub fn register_dshow_dll_elevated() -> Result<(), String> {
+        Self::register_specific_dll_elevated("onecontroll_vcam_dshow.dll", VCAM_DSHOW_CLSID)
+    }
+
+    fn supports_win11_mf_vcam() -> bool {
+        unsafe {
+            let mfsensor = LoadLibraryW(to_wide("mfsensorgroup.dll").as_ptr());
+            if mfsensor.is_null() {
+                return false;
+            }
+            !GetProcAddress(mfsensor, b"MFCreateVirtualCamera\0".as_ptr()).is_null()
         }
     }
 
@@ -250,6 +285,19 @@ impl VirtualCamController {
         if self.active.load(Ordering::Relaxed) {
             return Ok("OneControll Camera is already active.".into());
         }
+
+        // Automatic Windows 10 DirectShow fallback when MFCreateVirtualCamera (Win 11+) is unavailable
+        if !Self::supports_win11_mf_vcam() {
+            if !Self::is_dshow_dll_registered() {
+                Self::register_dshow_dll_elevated()?;
+            }
+            self.active.store(true, Ordering::Relaxed);
+            return Ok(
+                "OneControll Camera (Windows 10 DirectShow) is live! Select 'OneControll Camera' in Discord, Zoom, or OBS."
+                    .into(),
+            );
+        }
+
         if !Self::is_dll_registered() {
             Self::register_dll_elevated()?;
         }

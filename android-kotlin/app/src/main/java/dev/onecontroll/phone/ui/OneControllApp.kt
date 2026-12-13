@@ -58,6 +58,7 @@ enum class PhoneTab(val label: String) {
     Files("Files"),
     Commands("Commands"),
     Connect("Connect"),
+    Settings("Settings"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -74,6 +75,7 @@ fun OneControllApp() {
     val transportMode by client.transportMode.collectAsState()
     val aiApprovals by client.aiApprovals.collectAsState()
     var activeTab by remember { mutableStateOf(if (connected) PhoneTab.Touchpad else PhoneTab.Connect) }
+    var previousTab by remember { mutableStateOf(PhoneTab.Touchpad) }
     var statsFullscreen by remember { mutableStateOf(false) }
     var screenFullscreen by remember { mutableStateOf(false) }
     var screenMonitorIndex by remember { mutableIntStateOf(0) }
@@ -127,10 +129,13 @@ fun OneControllApp() {
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
     }
+    BackHandler(enabled = !drawerState.isOpen && activeTab == PhoneTab.Settings) {
+        activeTab = previousTab
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = activeTab != PhoneTab.Touchpad && activeTab != PhoneTab.Screen,
+        gesturesEnabled = drawerState.isOpen || (activeTab != PhoneTab.Touchpad && activeTab != PhoneTab.Screen),
         drawerContent = {
             ModalDrawerSheet(
                 drawerContainerColor = OneColors.Bar,
@@ -164,13 +169,19 @@ fun OneControllApp() {
                                     .background(OneColors.Accent)
                             )
                         }
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text("OneControll", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = OneColors.TextPrimary)
                             Text(
                                 if (connected) "Connected · ${pcName.ifBlank { "PC" }}" else "Not connected",
                                 fontSize = 12.sp,
                                 color = if (connected) OneColors.Accent else OneColors.TextMuted
                             )
+                        }
+                        IconButton(
+                            onClick = { scope.launch { drawerState.close() } },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Close menu", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
                         }
                     }
 
@@ -347,6 +358,7 @@ fun OneControllApp() {
                                 PhoneTab.Files -> "File Share"
                                 PhoneTab.Commands -> "PC Commands"
                                 PhoneTab.Connect -> "Connect"
+                                PhoneTab.Settings -> "Settings"
                                 else -> "OneControll"
                             },
                             fontWeight = FontWeight.Bold,
@@ -361,12 +373,12 @@ fun OneControllApp() {
                             shape = CircleShape,
                             color = if (connected) OneColors.SuccessBg else OneColors.SurfaceHigh,
                             border = BorderStroke(1.dp, if (connected) ColorSuccessBorder else OneColors.BorderStrong),
-                            modifier = Modifier.padding(end = 12.dp)
+                            modifier = Modifier.padding(end = 4.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -376,13 +388,30 @@ fun OneControllApp() {
                                 )
                                 Text(
                                     text = if (connected) "${pcName.ifBlank { "PC" }} · $transportMode" else "Pair PC",
-                                    fontSize = 12.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (connected) ColorSuccessText else OneColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                        IconButton(
+                            onClick = {
+                                if (activeTab == PhoneTab.Settings) {
+                                    activeTab = previousTab
+                                } else {
+                                    previousTab = activeTab
+                                    activeTab = PhoneTab.Settings
+                                }
+                            },
+                            modifier = Modifier.padding(end = 4.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Settings,
+                                contentDescription = "Settings",
+                                tint = if (activeTab == PhoneTab.Settings) OneColors.Accent else OneColors.TextSecondary
+                            )
                         }
                     }
                 )
@@ -439,6 +468,7 @@ fun OneControllApp() {
                     PhoneTab.Clipboard -> ClipboardAndAlertsScreen(client)
                     PhoneTab.Files -> FilesScreen(client)
                     PhoneTab.Commands -> CommandsScreen(client)
+                    PhoneTab.Settings -> SettingsScreen(client = client, onClose = { activeTab = previousTab })
                 }
             }
         }
@@ -708,11 +738,42 @@ fun ConnectScreen(client: OneControllClient) {
 fun TouchpadScreen(client: OneControllClient) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val appPrefs = remember { context.getSharedPreferences("onecontroll_prefs", Context.MODE_PRIVATE) }
     val connected by client.connected.collectAsState()
     val volumeLevel by client.volumeLevel.collectAsState()
     val volumeMuted by client.volumeMuted.collectAsState()
     var keyboardText by remember { mutableStateOf("") }
     var sliderPos by remember(volumeLevel) { mutableFloatStateOf(volumeLevel.toFloat()) }
+
+    // Precision DPI & behavior settings (live-synced with Settings screen)
+    var selectedDpi by remember { mutableIntStateOf(appPrefs.getInt("trackpad_dpi", 1200)) }
+    var useAccel by remember { mutableStateOf(appPrefs.getBoolean("trackpad_accel", true)) }
+    var tapClick by remember { mutableStateOf(appPrefs.getBoolean("trackpad_tap_click", true)) }
+    var naturalScroll by remember { mutableStateOf(appPrefs.getBoolean("trackpad_natural_scroll", false)) }
+    var scrollSpeed by remember { mutableFloatStateOf(appPrefs.getFloat("trackpad_scroll_speed", 1.0f)) }
+    var showSensitivityMenu by remember { mutableStateOf(false) }
+
+    DisposableEffect(appPrefs) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
+            selectedDpi = p.getInt("trackpad_dpi", 1200)
+            useAccel = p.getBoolean("trackpad_accel", true)
+            tapClick = p.getBoolean("trackpad_tap_click", true)
+            naturalScroll = p.getBoolean("trackpad_natural_scroll", false)
+            scrollSpeed = p.getFloat("trackpad_scroll_speed", 1.0f)
+        }
+        appPrefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { appPrefs.unregisterOnSharedPreferenceChangeListener(l) }
+    }
+
+    val activeDpiPreset = remember(selectedDpi) {
+        TrackpadDpiPresets.find { it.dpi == selectedDpi } ?: TrackpadDpiPresets[2]
+    }
+    val dpiScaleState = rememberUpdatedState(activeDpiPreset.scale)
+    val useAccelState = rememberUpdatedState(useAccel)
+    val tapClickState = rememberUpdatedState(tapClick)
+    val naturalScrollState = rememberUpdatedState(naturalScroll)
+    val scrollSpeedState = rememberUpdatedState(scrollSpeed)
+    val densityFactor = density.density.coerceAtLeast(1f)
 
     // Collapsible dropdown panels (collapsed by default for maximum trackpad area)
     var showKeyboardPanel by remember { mutableStateOf(false) }
@@ -731,10 +792,10 @@ fun TouchpadScreen(client: OneControllClient) {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Resizable Precision Multi-Touch Trackpad (/impeccable tactile layout)
+        // Resizable Precision Multi-Touch Trackpad (DPI-normalized + sub-pixel residual accumulator)
         val trackpadModifier = when {
             customTrackpadHeightDp != null -> Modifier.fillMaxWidth().height(customTrackpadHeightDp!!.dp)
-            anyPanelOpen -> Modifier.fillMaxWidth().height(260.dp)
+            anyPanelOpen -> Modifier.fillMaxWidth().height(250.dp)
             else -> Modifier.fillMaxWidth().weight(1f)
         }
 
@@ -753,15 +814,18 @@ fun TouchpadScreen(client: OneControllClient) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .pointerInput(connected) {
+                    .pointerInput(connected, densityFactor) {
                         if (!connected) return@pointerInput
                         var lastTapMs = 0L
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downTime = System.currentTimeMillis()
-                            var totalMoved = 0f
+                            var totalMovedDp = 0f
                             var prevX = down.position.x
                             var prevY = down.position.y
+                            var remX = 0f
+                            var remY = 0f
+                            var scrollRem = 0f
                             var wasTwoFinger = false
 
                             while (true) {
@@ -769,8 +833,8 @@ fun TouchpadScreen(client: OneControllClient) {
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) {
                                     val elapsed = System.currentTimeMillis() - downTime
-                                    if (!wasTwoFinger && totalMoved < 14f) {
-                                        if (elapsed > 450) {
+                                    if (tapClickState.value && !wasTwoFinger && totalMovedDp < 6.5f) {
+                                        if (elapsed > 420) {
                                             client.mouseClick("right", false)
                                         } else if (System.currentTimeMillis() - lastTapMs < 280) {
                                             client.mouseClick("left", true)
@@ -785,23 +849,44 @@ fun TouchpadScreen(client: OneControllClient) {
                                 if (pressed.size >= 2) {
                                     wasTwoFinger = true
                                     val avgY = pressed.map { it.position.y }.average().toFloat()
-                                    val dy = avgY - prevY
-                                    if (abs(dy) >= 10f) {
-                                        client.mouseScroll(0, (dy / 14f).roundToInt())
-                                        prevY = avgY
+                                    val dyDp = (avgY - prevY) / densityFactor
+                                    prevY = avgY
+                                    val dir = if (naturalScrollState.value) -1f else 1f
+                                    scrollRem += dyDp * dir * 0.16f * scrollSpeedState.value
+                                    val ticks = scrollRem.toInt()
+                                    if (ticks != 0) {
+                                        client.mouseScroll(0, ticks)
+                                        scrollRem -= ticks
                                     }
                                     pressed.forEach { it.consume() }
                                 } else {
                                     val p = pressed.first()
-                                    val dx = p.position.x - prevX
-                                    val dy = p.position.y - prevY
+                                    val dxDp = (p.position.x - prevX) / densityFactor
+                                    val dyDp = (p.position.y - prevY) / densityFactor
                                     prevX = p.position.x
                                     prevY = p.position.y
-                                    totalMoved += abs(dx) + abs(dy)
-                                    if (abs(dx) >= 0.7f || abs(dy) >= 0.7f) {
-                                        val speed = abs(dx) + abs(dy)
-                                        val mult = if (speed < 4f) 1.0f else if (speed < 14f) 1.55f else 2.2f
-                                        client.mouseMove((dx * mult).roundToInt(), (dy * mult).roundToInt())
+                                    val distDp = kotlin.math.hypot(dxDp, dyDp)
+                                    totalMovedDp += distDp
+                                    if (distDp > 0.05f) {
+                                        // Smooth ballistic acceleration: 1:1 ultra-precise on slow moves, progressive on flicks
+                                        val accelMult = if (!useAccelState.value) {
+                                            1.0f
+                                        } else when {
+                                            distDp < 1.2f -> 0.85f
+                                            distDp < 3.5f -> 1.05f + (distDp - 1.2f) * 0.12f
+                                            distDp < 10.0f -> 1.33f + (distDp - 3.5f) * 0.09f
+                                            else -> 1.95f.coerceAtMost(1.92f + (distDp - 10.0f) * 0.04f)
+                                        }
+                                        val scale = dpiScaleState.value * accelMult
+                                        remX += dxDp * scale
+                                        remY += dyDp * scale
+                                        val outX = remX.toInt()
+                                        val outY = remY.toInt()
+                                        if (outX != 0 || outY != 0) {
+                                            client.mouseMove(outX, outY)
+                                            remX -= outX
+                                            remY -= outY
+                                        }
                                     }
                                     p.consume()
                                 }
@@ -812,7 +897,7 @@ fun TouchpadScreen(client: OneControllClient) {
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
-                        if (connected) "Touchpad" else "Not connected",
+                        if (connected) "Touchpad · ${activeDpiPreset.dpi} DPI" else "Not connected",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (connected) OneColors.TextSecondary else OneColors.TextMuted
@@ -875,6 +960,65 @@ fun TouchpadScreen(client: OneControllClient) {
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(1.3f).height(48.dp)
             ) { Text("Right", fontWeight = FontWeight.SemiBold) }
+        }
+
+        // Sensitivity (DPI) Dropdown — placed right below mouse buttons
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Surface(
+                onClick = { showSensitivityMenu = true },
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Surface,
+                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                modifier = Modifier.fillMaxWidth().height(44.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.Speed, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(18.dp))
+                        Text("Sensitivity", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            activeDpiPreset.label,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.Accent
+                        )
+                        Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            DropdownMenu(
+                expanded = showSensitivityMenu,
+                onDismissRequest = { showSensitivityMenu = false },
+                modifier = Modifier.background(OneColors.SurfaceHigh)
+            ) {
+                TrackpadDpiPresets.forEach { preset ->
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    preset.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (preset.dpi == selectedDpi) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (preset.dpi == selectedDpi) OneColors.Accent else OneColors.TextPrimary
+                                )
+                            }
+                        },
+                        onClick = {
+                            selectedDpi = preset.dpi
+                            appPrefs.edit().putInt("trackpad_dpi", preset.dpi).apply()
+                            showSensitivityMenu = false
+                        }
+                    )
+                }
+            }
         }
 
         // Separate Dropdown Toggles for Keyboard and Volume & Media (48dp touch targets)

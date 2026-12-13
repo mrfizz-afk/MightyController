@@ -1,4 +1,5 @@
 use crate::protocol::{DiskStat, ProcessInfo, SystemStatsPayload};
+use crate::wireless_battery::WirelessBatteryEngine;
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -15,25 +16,35 @@ pub struct StatsMonitor {
     pub interval_ms: Arc<AtomicU64>,
     pub stats_tx: watch::Sender<SystemStatsPayload>,
     pub stats_rx: watch::Receiver<SystemStatsPayload>,
+    pub wireless: Arc<WirelessBatteryEngine>,
+    pub force_wireless_refresh: Arc<AtomicBool>,
 }
 
 impl StatsMonitor {
-    pub fn new() -> Self {
+    pub fn new(on_battery_alert: Arc<dyn Fn(String, String) + Send + Sync>) -> Self {
         let (stats_tx, stats_rx) = watch::channel(SystemStatsPayload::default());
         let mon = Self {
             active: Arc::new(AtomicBool::new(false)),
             interval_ms: Arc::new(AtomicU64::new(1000)),
             stats_tx,
             stats_rx,
+            wireless: Arc::new(WirelessBatteryEngine::new()),
+            force_wireless_refresh: Arc::new(AtomicBool::new(true)),
         };
-        mon.spawn_loop();
+        mon.spawn_loop(on_battery_alert);
         mon
     }
 
-    fn spawn_loop(&self) {
+    pub fn trigger_wireless_refresh(&self) {
+        self.force_wireless_refresh.store(true, Ordering::Relaxed);
+    }
+
+    fn spawn_loop(&self, on_battery_alert: Arc<dyn Fn(String, String) + Send + Sync>) {
         let active = self.active.clone();
         let interval_ms = self.interval_ms.clone();
         let tx = self.stats_tx.clone();
+        let wireless = self.wireless.clone();
+        let force_wireless = self.force_wireless_refresh.clone();
 
         std::thread::spawn(move || {
             let mut sys = System::new_all();
@@ -44,6 +55,8 @@ impl StatsMonitor {
             let mut last_net_sample = Instant::now();
             let mut cached_wmi_cpu_temp: Option<f32> = None;
             let mut cached_ping_ms: Option<f32> = None;
+            let mut cached_batteries = Vec::new();
+            let mut cached_wireless_backend = "Native".to_string();
 
             loop {
                 if !active.load(Ordering::Relaxed) || tx.receiver_count() <= 1 {
@@ -107,6 +120,14 @@ impl StatsMonitor {
 
                 if tick % 5 == 0 {
                     cached_ping_ms = measure_ping_ms();
+                }
+                if tick % 15 == 0 || force_wireless.swap(false, Ordering::Relaxed) {
+                    let (devs, backend, alerts) = wireless.poll();
+                    cached_batteries = devs;
+                    cached_wireless_backend = backend;
+                    for (title, body) in alerts {
+                        on_battery_alert(title, body);
+                    }
                 }
 
                 tick = tick.wrapping_add(1);
@@ -182,6 +203,9 @@ impl StatsMonitor {
                     net_up_kbps,
                     ping_ms: cached_ping_ms,
                     uptime_secs: System::uptime(),
+                    wireless_batteries: cached_batteries.clone(),
+                    wireless_alert_settings: wireless.alert_settings(),
+                    wireless_backend: cached_wireless_backend.clone(),
                 };
 
                 let _ = tx.send(payload);
@@ -192,17 +216,36 @@ impl StatsMonitor {
     }
 }
 
-/// Non-admin Windows CPU/ThermalZone temperature fallback (LibreHardwareMonitor / OpenHardwareMonitor / PerfCounters)
+/// Accurate Windows CPU die temperature reader:
+/// 1. Core Temp shared memory (`CoreTempMappingObjectEx`, instant Win32 read)
+/// 2. LibreHardwareMonitor / OpenHardwareMonitor WMI
+/// 3. Named CPU ThermalZone (explicitly rejects generic static ACPI `_TZ.TZ00` dummy values like 27.8°C)
 fn query_windows_cpu_temp() -> Option<f32> {
+    if let Some(t) = read_coretemp_shm() {
+        return Some(t);
+    }
+
     let ps = r#"
 $t = $null
-try {
-    $s = Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'CPU|Package|Core|Tctl' } | Select-Object -First 1
-    if ($s) { $t = [float]$s.Value }
-} catch {}
+foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+    if ($null -eq $t) {
+        try {
+            $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq 'Temperature' }
+            $s = $sensors | Where-Object { $_.Name -match 'CPU Package|Core \(Tctl/Tdie\)|CPU \(Tctl/Tdie\)|Package' } | Select-Object -First 1
+            if (-not $s) {
+                $s = $sensors | Where-Object { $_.Name -match 'CPU|Core Max|Core Average|Tctl' } | Select-Object -First 1
+            }
+            if ($s -and [float]$s.Value -gt 15 -and [float]$s.Value -lt 125) { $t = [float]$s.Value }
+        } catch {}
+    }
+}
 if ($null -eq $t) {
     try {
-        $z = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop | Where-Object { $_.Temperature -gt 273 } | Select-Object -First 1
+        # Only trust ThermalZoneInformation if explicitly labeled as a CPU/Core/Package zone
+        # (generic \_TZ.TZ00 / \_TZ.TZ10 on Intel/AMD desktops return static dummy 27.8C / 16.8C ACPI trip points)
+        $z = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction Stop |
+            Where-Object { $_.Name -match 'CPU|PKG|CORE|DTS|TCTL' -and $_.Temperature -gt 288 -and $_.Temperature -lt 398 } |
+            Select-Object -First 1
         if ($z) { $t = ([float]$z.Temperature) - 273.15 }
     } catch {}
 }
@@ -220,7 +263,50 @@ if ($null -ne $t) { [math]::Round($t, 1) }
     text.trim()
         .parse::<f32>()
         .ok()
-        .filter(|v| *v > 10.0 && *v < 125.0)
+        .filter(|v| *v > 15.0 && *v < 125.0)
+}
+
+/// Read real CPU package/core temperature from Core Temp shared memory (`CoreTempMappingObjectEx`) if running.
+fn read_coretemp_shm() -> Option<f32> {
+    const FILE_MAP_READ: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenFileMappingW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut std::ffi::c_void;
+        fn MapViewOfFile(h_file_mapping_object: *mut std::ffi::c_void, dw_desired_access: u32, dw_file_offset_high: u32, dw_file_offset_low: u32, dw_number_of_bytes_to_map: usize) -> *const u8;
+        fn UnmapViewOfFile(lp_base_address: *const u8) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    let name_wide: Vec<u16> = "CoreTempMappingObjectEx\0".encode_utf16().collect();
+    unsafe {
+        let handle = OpenFileMappingW(FILE_MAP_READ, 0, name_wide.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        // CoreTempSharedDataEx layout: uiLoad[256] (1024B), uiTjMax[128] (512B), uiCoreCnt (4B), uiCPUCnt (4B), fTemp[256] (1024B)
+        let ptr = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 2600);
+        if ptr.is_null() {
+            CloseHandle(handle);
+            return None;
+        }
+        let core_cnt = *(ptr.add(1536) as *const u32);
+        let count = (core_cnt as usize).clamp(1, 64);
+        let temps_ptr = ptr.add(1544) as *const f32;
+        let mut max_temp: f32 = 0.0;
+        for i in 0..count {
+            let t = *temps_ptr.add(i);
+            if t > 15.0 && t < 125.0 && t > max_temp {
+                max_temp = t;
+            }
+        }
+        UnmapViewOfFile(ptr);
+        CloseHandle(handle);
+        if max_temp > 15.0 {
+            Some((max_temp * 10.0).round() / 10.0)
+        } else {
+            None
+        }
+    }
 }
 
 fn query_nvidia_gpu() -> (String, f32, u32, u32, f32, Option<f32>) {

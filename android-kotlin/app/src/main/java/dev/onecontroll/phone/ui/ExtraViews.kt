@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.*
@@ -63,10 +64,16 @@ fun AiCodingScreen(client: OneControllClient) {
     var selectedModel by remember { mutableStateOf(prefs.getString("ai_model", "default") ?: "default") }
     var selectedEffort by remember { mutableStateOf(prefs.getString("ai_effort", "medium") ?: "medium") }
     var expandedResultIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedThreadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var activeReplyChatId by remember { mutableStateOf<String?>(null) }
+    var inlineReplyText by remember { mutableStateOf("") }
+    var inlineReplyAttachments by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
     var copiedResultId by remember { mutableStateOf<String?>(null) }
     var historyMenuExpanded by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
     var showToolsAndHooks by remember { mutableStateOf(false) }
+    var showCwdField by remember { mutableStateOf(false) }
+    var customCwd by remember { mutableStateOf(prefs.getString("ai_cwd", "") ?: "") }
     var pendingAttachments by remember { mutableStateOf<List<Pair<Uri, String>>>(emptyList()) }
     var uploadingAttachments by remember { mutableStateOf(false) }
 
@@ -82,6 +89,21 @@ fun AiCodingScreen(client: OneControllClient) {
                 u to name
             }
             pendingAttachments = (pendingAttachments + added).distinctBy { it.first }.take(5)
+        }
+    }
+
+    val pickReplyFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val added = uris.map { u ->
+                val name = context.contentResolver.query(u, null, null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (c.moveToFirst() && idx >= 0) c.getString(idx) else null
+                } ?: u.lastPathSegment?.substringAfterLast('/') ?: "file"
+                u to name
+            }
+            inlineReplyAttachments = (inlineReplyAttachments + added).distinctBy { it.first }.take(5)
         }
     }
 
@@ -464,7 +486,7 @@ fun AiCodingScreen(client: OneControllClient) {
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Attach Pics / PDFs row
+            // Attach Pics / PDFs + Optional Project Folder (CWD) row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -479,23 +501,67 @@ fun AiCodingScreen(client: OneControllClient) {
                 ) {
                     Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("Attach Pic / PDF", fontSize = 12.sp, color = OneColors.TextPrimary)
+                    Text("Pic / PDF", fontSize = 12.sp, color = OneColors.TextPrimary)
                 }
-                if (pendingAttachments.isNotEmpty()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
-                    ) {
-                        pendingAttachments.forEach { (uri, name) ->
-                            InputChip(
-                                selected = true,
-                                onClick = { pendingAttachments = pendingAttachments.filterNot { it.first == uri } },
-                                label = { Text(name, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                trailingIcon = {
-                                    Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp))
-                                }
-                            )
+                OutlinedButton(
+                    onClick = { showCwdField = !showCwdField },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(36.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (customCwd.isNotBlank()) OneColors.AccentBorder else OneColors.BorderSubtle
+                    )
+                ) {
+                    Icon(Icons.Outlined.FolderOpen, contentDescription = null, tint = if (customCwd.isNotBlank()) OneColors.Accent else OneColors.TextSecondary, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        if (customCwd.isNotBlank()) customCwd.substringAfterLast('\\').ifBlank { "Folder" } else "Folder",
+                        fontSize = 12.sp,
+                        color = OneColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (showCwdField) {
+                OutlinedTextField(
+                    value = customCwd,
+                    onValueChange = {
+                        customCwd = it
+                        prefs.edit().putString("ai_cwd", it).apply()
+                    },
+                    label = { Text("PC Working Folder (optional)", fontSize = 12.sp) },
+                    placeholder = { Text("e.g. J:\\Projects\\MyApp", fontSize = 12.sp) },
+                    singleLine = true,
+                    trailingIcon = {
+                        if (customCwd.isNotEmpty()) {
+                            IconButton(onClick = {
+                                customCwd = ""
+                                prefs.edit().remove("ai_cwd").apply()
+                            }) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Clear folder", modifier = Modifier.size(16.dp))
+                            }
                         }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            if (pendingAttachments.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                ) {
+                    pendingAttachments.forEach { (uri, name) ->
+                        InputChip(
+                            selected = true,
+                            onClick = { pendingAttachments = pendingAttachments.filterNot { it.first == uri } },
+                            label = { Text(name, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = {
+                                Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp))
+                            }
+                        )
                     }
                 }
             }
@@ -538,6 +604,7 @@ fun AiCodingScreen(client: OneControllClient) {
                             client.runAiPrompt(
                                 tool = selectedTool,
                                 prompt = p,
+                                cwd = customCwd.trim().takeIf { it.isNotEmpty() },
                                 model = selectedModel.takeIf { it != "default" },
                                 effort = selectedEffort,
                                 attachments = uploadedPaths
@@ -561,7 +628,7 @@ fun AiCodingScreen(client: OneControllClient) {
             }
         }
 
-        // 3. Summarized AI Command Results (with Model + Effort badge, Copy, Delete, Expand)
+        // 3. Threaded AI Chats & Results (Reply in same chat, Stop, Thread view, Copy, Re-run, Delete)
         if (prompts.isNotEmpty()) {
             TonalCard {
                 Row(
@@ -570,7 +637,7 @@ fun AiCodingScreen(client: OneControllClient) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Results (${prompts.size})",
+                        "Chats (${prompts.size})",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = OneColors.TextPrimary
@@ -588,8 +655,11 @@ fun AiCodingScreen(client: OneControllClient) {
                 prompts.forEachIndexed { idx, pr ->
                     if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
                     val expanded = pr.id in expandedResultIds
+                    val threadOpen = pr.id in expandedThreadIds
+                    val replyingHere = activeReplyChatId == pr.id
                     val isCopied = copiedResultId == pr.id
                     val copyPayload = if (pr.rawOutput.isNotBlank()) pr.rawOutput else pr.summary
+                    val turnCount = (pr.turns.count { it.role == "user" }).coerceAtLeast(1)
                     val modelMeta = buildString {
                         append(pr.model.ifBlank { pr.tool })
                         if (pr.effort.isNotBlank()) {
@@ -598,8 +668,8 @@ fun AiCodingScreen(client: OneControllClient) {
                         }
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        // Top metadata row: Tool + Model/Effort pill + Status + Actions
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        // Top metadata row: Model/Effort pill + Turn count + Status/Stop + Copy/Delete
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -625,12 +695,27 @@ fun AiCodingScreen(client: OneControllClient) {
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                     )
                                 }
+                                if (turnCount > 1) {
+                                    Text(
+                                        "${turnCount}t",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = OneColors.TextSecondary
+                                    )
+                                }
                                 if (pr.status == "running") {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(13.dp),
                                         strokeWidth = 2.dp,
                                         color = OneColors.Accent
                                     )
+                                    TextButton(
+                                        onClick = { client.stopAiPrompt(pr.id) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(26.dp)
+                                    ) {
+                                        Text("Stop", fontSize = 11.sp, color = OneColors.Danger, fontWeight = FontWeight.SemiBold)
+                                    }
                                 } else {
                                     val secStr = if (pr.durationMs > 0) String.format("%.1fs", pr.durationMs / 1000f) else ""
                                     Text(
@@ -649,7 +734,7 @@ fun AiCodingScreen(client: OneControllClient) {
                                         copiedResultId = pr.id
                                     },
                                     enabled = copyPayload.isNotBlank(),
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         if (isCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
@@ -659,12 +744,15 @@ fun AiCodingScreen(client: OneControllClient) {
                                     )
                                 }
                                 IconButton(
-                                    onClick = { client.deleteAiPrompt(pr.id) },
-                                    modifier = Modifier.size(36.dp)
+                                    onClick = {
+                                        if (activeReplyChatId == pr.id) activeReplyChatId = null
+                                        client.deleteAiPrompt(pr.id)
+                                    },
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         Icons.Outlined.DeleteOutline,
-                                        contentDescription = "Delete result",
+                                        contentDescription = "Delete chat",
                                         tint = OneColors.TextMuted,
                                         modifier = Modifier.size(17.dp)
                                     )
@@ -672,55 +760,96 @@ fun AiCodingScreen(client: OneControllClient) {
                             }
                         }
 
-                        Text(
-                            pr.prompt,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = OneColors.TextSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-
-                        if (pr.attachments.isNotEmpty()) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                        // Latest prompt (or full conversation thread when expanded)
+                        if (threadOpen && pr.turns.isNotEmpty()) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(OneColors.Canvas)
+                                    .padding(10.dp)
                             ) {
-                                pr.attachments.forEach { fname ->
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = OneColors.Canvas,
-                                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                                pr.turns.forEachIndexed { tIdx, turn ->
+                                    if (tIdx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                                    val isUser = turn.role == "user"
+                                    val isErr = turn.role == "error"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        Text(
+                                            if (isUser) "You" else if (isErr) "Error" else pr.model.ifBlank { pr.tool },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isUser) OneColors.Accent else if (isErr) OneColors.Danger else OneColors.TextSecondary
+                                        )
+                                        Text(
+                                            turn.timestamp,
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = OneColors.TextMuted
+                                        )
+                                    }
+                                    Text(
+                                        text = if (!isUser && !expanded && turn.summary.isNotBlank()) turn.summary else turn.text,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp,
+                                        color = if (isErr) OneColors.Danger else OneColors.TextPrimary
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                pr.prompt,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = OneColors.TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            if (pr.attachments.isNotEmpty()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                                ) {
+                                    pr.attachments.forEach { fname ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = OneColors.Canvas,
+                                            border = BorderStroke(1.dp, OneColors.BorderSubtle)
                                         ) {
-                                            Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(12.dp))
-                                            Spacer(Modifier.width(3.dp))
-                                            Text(fname, fontSize = 11.sp, color = OneColors.TextSecondary)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(12.dp))
+                                                Spacer(Modifier.width(3.dp))
+                                                Text(fname, fontSize = 11.sp, color = OneColors.TextSecondary)
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = OneColors.Canvas,
-                            border = BorderStroke(
-                                1.dp,
-                                if (pr.status == "error") OneColors.DangerBorder else OneColors.BorderSubtle
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = if (expanded && pr.rawOutput.isNotBlank()) pr.rawOutput else pr.summary,
-                                fontSize = 13.sp,
-                                lineHeight = 19.sp,
-                                color = if (pr.status == "error") OneColors.Danger else OneColors.TextPrimary,
-                                modifier = Modifier.padding(11.dp)
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = OneColors.Canvas,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (pr.status == "error") OneColors.DangerBorder else OneColors.BorderSubtle
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (expanded && pr.rawOutput.isNotBlank()) pr.rawOutput else pr.summary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp,
+                                    color = if (pr.status == "error") OneColors.Danger else OneColors.TextPrimary,
+                                    modifier = Modifier.padding(11.dp)
+                                )
+                            }
                         }
 
                         if (pr.storedAt.isNotBlank()) {
@@ -748,29 +877,171 @@ fun AiCodingScreen(client: OneControllClient) {
                             }
                         }
 
+                        // Action row: Reply (continue same chat), Thread toggle, Full output, Re-run
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                "${pr.tool} · ${pr.createdAt}",
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = OneColors.TextMuted
-                            )
-                            if (pr.status == "done" && pr.rawOutput.length > pr.summary.length) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (replyingHere) {
+                                            activeReplyChatId = null
+                                        } else {
+                                            activeReplyChatId = pr.id
+                                            inlineReplyText = ""
+                                            inlineReplyAttachments = emptyList()
+                                        }
+                                    },
+                                    enabled = connected && pr.status != "running",
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (replyingHere) "Close" else "Reply", fontSize = 11.5.sp)
+                                }
+                                if (pr.turns.size > 2) {
+                                    TextButton(
+                                        onClick = {
+                                            expandedThreadIds = if (threadOpen) expandedThreadIds - pr.id else expandedThreadIds + pr.id
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Text(
+                                            if (threadOpen) "Latest" else "Thread (${turnCount})",
+                                            fontSize = 11.5.sp,
+                                            color = OneColors.TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (pr.status == "done" && pr.rawOutput.length > pr.summary.length) {
+                                    TextButton(
+                                        onClick = {
+                                            expandedResultIds = if (expanded) expandedResultIds - pr.id else expandedResultIds + pr.id
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(32.dp)
+                                    ) {
+                                        Text(
+                                            if (expanded) "Summary" else "Full",
+                                            fontSize = 11.5.sp,
+                                            color = OneColors.Accent
+                                        )
+                                    }
+                                }
                                 TextButton(
                                     onClick = {
-                                        expandedResultIds = if (expanded) expandedResultIds - pr.id else expandedResultIds + pr.id
+                                        client.runAiPrompt(
+                                            tool = pr.tool,
+                                            prompt = pr.prompt,
+                                            cwd = customCwd.trim().takeIf { it.isNotEmpty() },
+                                            model = selectedModel.takeIf { it != "default" },
+                                            effort = selectedEffort,
+                                            replyToId = pr.id
+                                        )
                                     },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    enabled = connected && pr.status != "running",
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(32.dp)
                                 ) {
-                                    Text(
-                                        if (expanded) "Show summary" else "Full output",
-                                        fontSize = 12.sp,
-                                        color = OneColors.Accent
-                                    )
+                                    Text("Re-run", fontSize = 11.5.sp, color = OneColors.TextSecondary)
+                                }
+                            }
+                        }
+
+                        // Inline Reply Composer (continues this exact chat!)
+                        if (replyingHere) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(OneColors.Canvas)
+                                    .padding(10.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = inlineReplyText,
+                                    onValueChange = { inlineReplyText = it },
+                                    placeholder = { Text("Continue this chat...", fontSize = 12.5.sp) },
+                                    minLines = 1,
+                                    maxLines = 3,
+                                    enabled = connected && !uploadingAttachments,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (inlineReplyAttachments.isNotEmpty()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                    ) {
+                                        inlineReplyAttachments.forEach { (uri, name) ->
+                                            InputChip(
+                                                selected = true,
+                                                onClick = { inlineReplyAttachments = inlineReplyAttachments.filterNot { it.first == uri } },
+                                                label = { Text(name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(13.dp)) }
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { pickReplyFilesLauncher.launch(arrayOf("image/*", "application/pdf")) },
+                                        enabled = connected && !uploadingAttachments,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(36.dp),
+                                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                                    ) {
+                                        Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Attach", fontSize = 11.5.sp, color = OneColors.TextPrimary)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val reply = inlineReplyText.trim()
+                                            val files = inlineReplyAttachments
+                                            if (reply.isNotEmpty() || files.isNotEmpty()) {
+                                                if (reply.isNotEmpty()) recordHistory(reply)
+                                                inlineReplyText = ""
+                                                inlineReplyAttachments = emptyList()
+                                                activeReplyChatId = null
+                                                scope.launch {
+                                                    val uploaded = mutableListOf<String>()
+                                                    if (files.isNotEmpty()) {
+                                                        uploadingAttachments = true
+                                                        for ((u, _) in files) {
+                                                            val res = client.uploadAiAttachment(u)
+                                                            if (res != null) uploaded.add(res.first)
+                                                        }
+                                                        uploadingAttachments = false
+                                                    }
+                                                    client.runAiPrompt(
+                                                        tool = pr.tool,
+                                                        prompt = reply,
+                                                        cwd = customCwd.trim().takeIf { it.isNotEmpty() },
+                                                        model = selectedModel.takeIf { it != "default" },
+                                                        effort = selectedEffort,
+                                                        attachments = uploaded,
+                                                        replyToId = pr.id
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        enabled = connected && !uploadingAttachments && (inlineReplyText.isNotBlank() || inlineReplyAttachments.isNotEmpty()),
+                                        modifier = Modifier.height(36.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                                    ) {
+                                        Text("Send Reply", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
                         }

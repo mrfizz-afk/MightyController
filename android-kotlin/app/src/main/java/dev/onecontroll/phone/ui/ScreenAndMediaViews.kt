@@ -724,7 +724,7 @@ fun ScreenScreen(
                                 modifier = Modifier.height(48.dp),
                                 border = BorderStroke(1.dp, OneColors.AccentBorder)
                             ) {
-                                Text("Install Virtual Display Driver on PC", fontSize = 12.5.sp, color = OneColors.Accent)
+                                Text("Install / Repair Virtual Display Driver", fontSize = 12.5.sp, color = OneColors.Accent)
                             }
                         }
                     }
