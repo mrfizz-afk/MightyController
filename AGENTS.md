@@ -54,3 +54,9 @@ Use live preview only during development, and keep it out of the build files.
   use the plugin's preview, or a screenshot of the live-preview application.
 - When the UI changes visibly, update the screenshots in `README.md`.
 - Format changed `.slint` files with `slint-lsp format -i <file>`.
+
+## Author, Publisher & Git Policy
+
+- **Author & Publisher:** `mrfizz-afk`
+- **Commit on every change:** Always stage and commit changes locally (`git commit`) every time changes are made.
+- **Hold GitHub pushes/releases:** Do not push to `origin` or create a GitHub release unless the user explicitly asks.

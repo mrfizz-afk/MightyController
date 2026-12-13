@@ -2,6 +2,11 @@
 name = "one-controll"
 version = "0.1.0"
 edition = "2024"
+authors = ["mrfizz-afk"]
+repository = "https://github.com/mrfizz-afk/MightyController"
+
+[package.metadata]
+publisher = "mrfizz-afk"
 
 [dependencies]
 slint = "1.19.0"
