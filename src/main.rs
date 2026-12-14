@@ -225,10 +225,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
 
     let ui_weak_for_mirror = ui.as_weak();
+    let mirror_frame_pending = Arc::new(AtomicBool::new(false));
     let mirror_frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync> =
         Arc::new(move |w, h, rgb| {
+            // Drop intermediate frame if Slint UI thread is still painting the previous one
+            if mirror_frame_pending.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let ui_weak = ui_weak_for_mirror.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            let pending = mirror_frame_pending.clone();
+            if slint::invoke_from_event_loop(move || {
+                pending.store(false, Ordering::Release);
                 if let Some(ui) = ui_weak.upgrade() {
                     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
                     let dst = buf.make_mut_bytes();
@@ -237,7 +244,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ui.set_mirror_frame(Image::from_rgb8(buf));
                     }
                 }
-            });
+            })
+            .is_err()
+            {
+                mirror_frame_pending.store(false, Ordering::Release);
+            }
         });
 
     let ui_weak_for_mirror_status = ui.as_weak();
@@ -744,10 +755,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ── Phone Mirror & Control callbacks ──
     {
         let m = mirror.clone();
+        let st = state.clone();
         ui.on_toggle_mirror(move || {
             if m.active.load(Ordering::Relaxed) {
+                let _ = st
+                    .phone_fs_tx
+                    .send(protocol::ServerMessage::SetPhoneMirror { enabled: false });
                 m.stop();
             } else {
+                let _ = st
+                    .phone_fs_tx
+                    .send(protocol::ServerMessage::SetPhoneMirror { enabled: true });
                 m.start();
             }
         });

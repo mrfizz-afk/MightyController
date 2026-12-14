@@ -15,6 +15,7 @@ pub struct PhoneMirrorController {
     pub device_height: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
     ws_last_frame_ms: Arc<std::sync::atomic::AtomicU64>,
+    ws_suppressed_until_ms: Arc<std::sync::atomic::AtomicU64>,
     ws_frame_tx: tokio::sync::watch::Sender<Arc<Vec<u8>>>,
     frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>,
     ui_notify: Arc<dyn Fn() + Send + Sync>,
@@ -33,6 +34,7 @@ impl PhoneMirrorController {
         };
         let (ws_frame_tx, ws_frame_rx) = tokio::sync::watch::channel(Arc::new(Vec::new()));
         let ws_last_frame_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ws_suppressed_until_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let active = Arc::new(AtomicBool::new(false));
         let dev_w = Arc::new(AtomicU32::new(1080));
         let dev_h = Arc::new(AtomicU32::new(2400));
@@ -58,6 +60,7 @@ impl PhoneMirrorController {
             device_height: dev_h,
             fps,
             ws_last_frame_ms,
+            ws_suppressed_until_ms,
             ws_frame_tx,
             frame_notify,
             ui_notify,
@@ -67,9 +70,16 @@ impl PhoneMirrorController {
     /// Non-blocking ingest of 30fps phone screen JPEG frames over WebSocket (`BIN_PHONE_SCREEN_JPEG = 0x04`).
     pub fn push_ws_frame(&self, jpeg_bytes: Vec<u8>) {
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        if now_ms < self.ws_suppressed_until_ms.load(Ordering::Relaxed) {
+            return;
+        }
         self.ws_last_frame_ms.store(now_ms, Ordering::Relaxed);
-        self.active.store(true, Ordering::Relaxed);
+        let was_active = self.active.swap(true, Ordering::Relaxed);
         let _ = self.ws_frame_tx.send(Arc::new(jpeg_bytes));
+        if !was_active {
+            *self.status.lock().unwrap() = "Live Wi-Fi/USB · WebSocket Cast".into();
+            (self.ui_notify)();
+        }
     }
 
     fn spawn_ws_decoder(
@@ -95,7 +105,10 @@ impl PhoneMirrorController {
                     if bytes.is_empty() {
                         continue;
                     }
-                    if let Ok(img) = image::load_from_memory(&bytes) {
+                    if !active.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg) {
                         let w = img.width();
                         let h = img.height();
                         dev_w.store(w, Ordering::Relaxed);
@@ -209,6 +222,7 @@ impl PhoneMirrorController {
             return;
         };
 
+        self.ws_suppressed_until_ms.store(0, Ordering::Relaxed);
         self.active.store(true, Ordering::Relaxed);
         *self.status.lock().unwrap() = format!("Mirroring {}...", ser);
         (self.ui_notify)();
@@ -222,57 +236,98 @@ impl PhoneMirrorController {
         let frame_notify = self.frame_notify.clone();
         let ui_notify = self.ui_notify.clone();
 
+        // Pipeline decode on a separate worker so ADB capture never waits for image decoding.
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let ser_dec = ser.clone();
+        let active_dec = active.clone();
+        let dev_w_dec = dev_w.clone();
+        let dev_h_dec = dev_h.clone();
+        let fps_dec = fps_atom.clone();
+        let status_dec = status.clone();
+        let frame_notify_dec = frame_notify.clone();
+        let ui_notify_dec = ui_notify.clone();
+
         std::thread::spawn(move || {
             let mut frames_in_sec = 0u32;
             let mut fps_start = Instant::now();
+            while let Ok(buf) = raw_rx.recv() {
+                if !active_dec.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&buf, 540) {
+                    dev_w_dec.store(orig_w, Ordering::Relaxed);
+                    dev_h_dec.store(orig_h, Ordering::Relaxed);
+                    (frame_notify_dec)(sw, sh, rgb);
+
+                    frames_in_sec += 1;
+                    if fps_start.elapsed() >= Duration::from_secs(1) {
+                        fps_dec.store(frames_in_sec, Ordering::Relaxed);
+                        frames_in_sec = 0;
+                        fps_start = Instant::now();
+                        *status_dec.lock().unwrap() = format!(
+                            "Live ADB · {} · {}×{} · {} fps",
+                            ser_dec,
+                            orig_w,
+                            orig_h,
+                            fps_dec.load(Ordering::Relaxed)
+                        );
+                        (ui_notify_dec)();
+                    }
+                } else if let Ok(img) = image::load_from_memory(&buf) {
+                    let orig_w = img.width();
+                    let orig_h = img.height();
+                    dev_w_dec.store(orig_w, Ordering::Relaxed);
+                    dev_h_dec.store(orig_h, Ordering::Relaxed);
+                    let scaled = if orig_h > 540 || orig_w > 540 {
+                        img.thumbnail(540, 540)
+                    } else {
+                        img
+                    };
+                    let rgb = scaled.to_rgb8();
+                    (frame_notify_dec)(rgb.width(), rgb.height(), rgb.into_raw());
+
+                    frames_in_sec += 1;
+                    if fps_start.elapsed() >= Duration::from_secs(1) {
+                        fps_dec.store(frames_in_sec, Ordering::Relaxed);
+                        frames_in_sec = 0;
+                        fps_start = Instant::now();
+                        *status_dec.lock().unwrap() = format!(
+                            "Live ADB · {} · {}×{} · {} fps",
+                            ser_dec,
+                            orig_w,
+                            orig_h,
+                            fps_dec.load(Ordering::Relaxed)
+                        );
+                        (ui_notify_dec)();
+                    }
+                }
+            }
+        });
+
+        // Use PNG (-p, ~350KB) over Wi-Fi ADB and raw RGBA over local/USB ADB.
+        let is_wifi_adb = ser.contains("_adb-tls")
+            || (ser.contains(':') && !ser.starts_with("127.0.0.1") && !ser.starts_with("localhost"));
+
+        std::thread::spawn(move || {
             while active.load(Ordering::Relaxed) {
                 // If 30fps WebSocket frames are actively streaming from the phone app, yield to them!
                 let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
                 if now_ms.saturating_sub(ws_last.load(Ordering::Relaxed)) < 1500 {
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
 
-                // Fast raw RGBA capture (skips PNG encode on phone & PNG decode on PC -> 5-8x faster!)
-                let out = Command::new(&adb)
-                    .args(["-s", &ser, "exec-out", "screencap"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                let mut cmd = Command::new(&adb);
+                if is_wifi_adb {
+                    cmd.args(["-s", &ser, "exec-out", "screencap", "-p"]);
+                } else {
+                    cmd.args(["-s", &ser, "exec-out", "screencap"]);
+                }
+                let out = cmd.creation_flags(CREATE_NO_WINDOW).output();
 
                 match out {
                     Ok(o) if o.status.success() && o.stdout.len() > 16 => {
-                        if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&o.stdout, 540) {
-                            dev_w.store(orig_w, Ordering::Relaxed);
-                            dev_h.store(orig_h, Ordering::Relaxed);
-                            (frame_notify)(sw, sh, rgb);
-
-                            frames_in_sec += 1;
-                            if fps_start.elapsed() >= Duration::from_secs(1) {
-                                fps_atom.store(frames_in_sec, Ordering::Relaxed);
-                                frames_in_sec = 0;
-                                fps_start = Instant::now();
-                                *status.lock().unwrap() = format!(
-                                    "Live ADB · {} · {}×{} · {} fps",
-                                    ser,
-                                    orig_w,
-                                    orig_h,
-                                    fps_atom.load(Ordering::Relaxed)
-                                );
-                                (ui_notify)();
-                            }
-                        } else if let Ok(img) = image::load_from_memory(&o.stdout) {
-                            let orig_w = img.width();
-                            let orig_h = img.height();
-                            dev_w.store(orig_w, Ordering::Relaxed);
-                            dev_h.store(orig_h, Ordering::Relaxed);
-                            let scaled = if orig_h > 540 || orig_w > 540 {
-                                img.thumbnail(540, 540)
-                            } else {
-                                img
-                            };
-                            let rgb = scaled.to_rgb8();
-                            (frame_notify)(rgb.width(), rgb.height(), rgb.into_raw());
-                        }
+                        let _ = raw_tx.try_send(o.stdout);
                     }
                     Ok(_) => {
                         *status.lock().unwrap() = format!("Screen capture paused ({})", ser);
@@ -287,6 +342,7 @@ impl PhoneMirrorController {
                     }
                 }
             }
+            drop(raw_tx);
             fps_atom.store(0, Ordering::Relaxed);
             *status.lock().unwrap() = format!("Mirror stopped ({})", ser);
             (ui_notify)();
@@ -294,6 +350,9 @@ impl PhoneMirrorController {
     }
 
     pub fn stop(&self) {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.ws_suppressed_until_ms
+            .store(now_ms + 1500, Ordering::Relaxed);
         self.active.store(false, Ordering::Relaxed);
         self.fps.store(0, Ordering::Relaxed);
         (self.ui_notify)();

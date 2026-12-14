@@ -185,6 +185,18 @@ export component PhoneMirrorView inherits ScrollView {
                                     }
                                 }
                             }
+                            scroll-event(ev) => {
+                                let sx = self.mouse-x / max(1px, self.width);
+                                let sy = self.mouse-y / max(1px, self.height);
+                                if (ev.delta-y > 0px) {
+                                    root.phone-swipe(sx, sy, sx, min(0.95, sy + 0.16));
+                                    return accept;
+                                } else if (ev.delta-y < 0px) {
+                                    root.phone-swipe(sx, sy, sx, max(0.05, sy - 0.16));
+                                    return accept;
+                                }
+                                return reject;
+                            }
                         }
                     }
 

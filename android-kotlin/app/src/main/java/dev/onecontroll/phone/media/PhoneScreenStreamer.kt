@@ -60,8 +60,8 @@ class PhoneScreenStreamer(
         val srcH = metrics.heightPixels.coerceAtLeast(640)
         val density = metrics.densityDpi.coerceAtLeast(160)
 
-        // Capture at ~540p target resolution directly in VirtualDisplay for near-zero CPU overhead.
-        val maxDim = 540f
+        // Capture at ~480p target resolution directly in VirtualDisplay for near-zero CPU & network overhead.
+        val maxDim = 480f
         val scale = (maxDim / maxOf(srcW, srcH).toFloat()).coerceAtMost(1f)
         val capW = ((srcW * scale).toInt() and 0xFFFE).coerceAtLeast(180)
         val capH = ((srcH * scale).toInt() and 0xFFFE).coerceAtLeast(180)
@@ -75,7 +75,7 @@ class PhoneScreenStreamer(
             try {
                 val now = System.currentTimeMillis()
                 // Target ~30 FPS (~30ms min interval) and skip if previous encode is still running.
-                if (now - lastFrameMs.get() < 28L || !busy.compareAndSet(false, true)) {
+                if (now - lastFrameMs.get() < 30L || !busy.compareAndSet(false, true)) {
                     return@setOnImageAvailableListener
                 }
                 lastFrameMs.set(now)
@@ -116,7 +116,7 @@ class PhoneScreenStreamer(
                     }
 
                     jpegOut.reset()
-                    sendBmp.compress(Bitmap.CompressFormat.JPEG, 72, jpegOut)
+                    sendBmp.compress(Bitmap.CompressFormat.JPEG, 68, jpegOut)
                     val bytes = jpegOut.toByteArray()
                     client.sendBinary(BIN_PHONE_SCREEN_JPEG, bytes)
 

@@ -65,7 +65,7 @@ unsafe extern "system" {
         off_high: u32,
         off_low: u32,
         bytes: usize,
-    ) -> *mut u8;
+    ) -> *const u8;
     fn UnmapViewOfFile(addr: *const u8) -> i32;
     fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
 }
@@ -176,7 +176,7 @@ impl VirtualCamController {
                 CloseHandle(h_file);
                 return None;
             }
-            let ptr = MapViewOfFile(h_map, 0x0002 | 0x0004, 0, 0, SHM_TOTAL_SIZE);
+            let ptr = MapViewOfFile(h_map, 0x0002 | 0x0004, 0, 0, SHM_TOTAL_SIZE) as *mut u8;
             if ptr.is_null() {
                 CloseHandle(h_map);
                 CloseHandle(h_file);
@@ -236,10 +236,12 @@ impl VirtualCamController {
         None
     }
 
+    #[allow(dead_code)]
     pub fn find_vcam_dll() -> Option<PathBuf> {
         Self::find_dll_by_name("onecontroll_vcam.dll")
     }
 
+    #[allow(dead_code)]
     pub fn find_dshow_vcam_dll() -> Option<PathBuf> {
         Self::find_dll_by_name("onecontroll_vcam_dshow.dll")
     }

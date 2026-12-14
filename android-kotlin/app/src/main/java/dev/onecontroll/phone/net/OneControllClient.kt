@@ -407,6 +407,9 @@ class OneControllClient(private val context: Context) {
     private val _clipboardFromPc = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val clipboardFromPc = _clipboardFromPc.asSharedFlow()
 
+    private val _remoteMirrorRequest = MutableSharedFlow<Boolean>(extraBufferCapacity = 4)
+    val remoteMirrorRequest = _remoteMirrorRequest.asSharedFlow()
+
     private fun loadSavedPcs(): List<SavedPc> {
         val raw = prefs.getString("saved_pcs", "[]") ?: "[]"
         val out = mutableListOf<SavedPc>()
@@ -589,6 +592,9 @@ class OneControllClient(private val context: Context) {
                                 monitorCount = count,
                                 isolatedInput = json.optBoolean("isolated_input", true),
                             )
+                        }
+                        "set_phone_mirror" -> {
+                            _remoteMirrorRequest.tryEmit(json.optBoolean("enabled", false))
                         }
                         "windows" -> {
                             val arr = json.optJSONArray("windows") ?: JSONArray()
@@ -1042,7 +1048,11 @@ class OneControllClient(private val context: Context) {
 
     fun sendBinary(prefix: Byte, payload: ByteArray, length: Int = payload.size): Boolean {
         val socket = ws ?: return false
-        val limit = if (prefix == BIN_CAMERA_JPEG) 96_000L else 128_000L
+        val limit = when (prefix) {
+            BIN_PHONE_SCREEN_JPEG -> 44_000L
+            BIN_CAMERA_JPEG -> 96_000L
+            else -> 128_000L
+        }
         if (socket.queueSize() > limit) return false
         val framed = ByteArray(length + 1)
         framed[0] = prefix

@@ -214,6 +214,7 @@ impl WirelessBatteryEngine {
         save_history(&h);
     }
 
+    #[allow(dead_code)]
     pub fn cached_snapshot(&self) -> (Vec<WirelessDeviceBattery>, String) {
         self.last_snapshot.lock().unwrap().clone()
     }

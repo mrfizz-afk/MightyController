@@ -102,6 +102,28 @@ fun OneControllApp() {
         }
     }
 
+    val remoteProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val data = res.data
+        if (res.resultCode == Activity.RESULT_OK && data != null) {
+            OneControllSession.startPhoneMirror(context, res.resultCode, data)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        client.remoteMirrorRequest.collect { enabled ->
+            if (enabled && !OneControllSession.phoneMirrorActive.value) {
+                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                if (mgr != null) {
+                    remoteProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                }
+            } else if (!enabled && OneControllSession.phoneMirrorActive.value) {
+                OneControllSession.stopPhoneMirror(context)
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         client.clipboardFromPc.collect { clipText ->
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
