@@ -11,6 +11,7 @@ pub enum GamepadMode {
     Xbox360 = 0,
     PlayStation = 1,
     Nintendo = 2,
+    NativeDs4 = 3,
 }
 
 impl From<u8> for GamepadMode {
@@ -18,6 +19,7 @@ impl From<u8> for GamepadMode {
         match v {
             1 => Self::PlayStation,
             2 => Self::Nintendo,
+            3 => Self::NativeDs4,
             _ => Self::Xbox360,
         }
     }
@@ -102,7 +104,7 @@ impl GamepadController {
 
     fn ensure_target(&self, mode: GamepadMode) -> bool {
         let mut guard = self.target.lock().unwrap();
-        let want_ds4 = mode == GamepadMode::PlayStation;
+        let want_ds4 = mode == GamepadMode::NativeDs4;
         let matches = match guard.as_ref() {
             Some(ActiveTarget::Ds4(_)) => want_ds4,
             Some(ActiveTarget::Xbox(_)) => !want_ds4,
@@ -155,8 +157,9 @@ impl GamepadController {
             }
             *guard = Some(ActiveTarget::Xbox(xbox));
             *self.status.lock().unwrap() = match mode {
-                GamepadMode::Nintendo => "Virtual Nintendo Switch Pro (XInput) active".into(),
-                _ => "Virtual Xbox 360 Controller active".into(),
+                GamepadMode::Nintendo => "Virtual Nintendo Switch Pro (XInput + Rumble) active".into(),
+                GamepadMode::PlayStation => "Virtual PS5 (XInput + Rumble) active".into(),
+                _ => "Virtual Xbox 360 Controller (Rumble) active".into(),
             };
         }
 

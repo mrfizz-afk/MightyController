@@ -7,31 +7,33 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioAttributes
 import android.os.Build
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Sensors
-import androidx.compose.material.icons.outlined.SportsEsports
-import androidx.compose.material.icons.outlined.Vibration
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -43,11 +45,17 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import dev.onecontroll.phone.net.OneControllClient
 import dev.onecontroll.phone.theme.OneColors
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -118,7 +126,6 @@ enum class GamepadLayout(
     ),
 }
 
-// Button bit indices matching src/gamepad.rs
 private const val BTN_SOUTH = 1 shl 0
 private const val BTN_EAST = 1 shl 1
 private const val BTN_WEST = 1 shl 2
@@ -142,11 +149,37 @@ fun GamepadScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val connected by client.connected.collectAsState()
+    val prefs = remember { context.getSharedPreferences("onecontroll_gamepad_prefs", Context.MODE_PRIVATE) }
 
-    var layout by remember { mutableStateOf(GamepadLayout.PS5) }
+    var layout by remember {
+        val saved = prefs.getString("layout", "PS5") ?: "PS5"
+        mutableStateOf(GamepadLayout.entries.firstOrNull { it.name == saved } ?: GamepadLayout.PS5)
+    }
+    var nativeDs4 by remember { mutableStateOf(prefs.getBoolean("native_ds4", false)) }
     var gyroEnabled by remember { mutableStateOf(false) }
-    var rumbleEnabled by remember { mutableStateOf(true) }
+    var rumbleEnabled by remember { mutableStateOf(prefs.getBoolean("rumble_enabled", true)) }
+    var editMode by remember { mutableStateOf(false) }
+
+    // Customizable HUD scale, opacity & stick deadzone
+    var hudScale by remember { mutableFloatStateOf(prefs.getFloat("hud_scale", 1.0f).coerceIn(0.70f, 1.35f)) }
+    var hudOpacity by remember { mutableFloatStateOf(prefs.getFloat("hud_opacity", 1.0f).coerceIn(0.35f, 1.0f)) }
+    var stickDeadzone by remember { mutableFloatStateOf(prefs.getFloat("stick_deadzone", 0.08f).coerceIn(0.03f, 0.25f)) }
+
+    // Draggable offsets (px) for each control cluster
+    fun loadOff(key: String) = Offset(prefs.getFloat("${key}_x", 0f), prefs.getFloat("${key}_y", 0f))
+    fun saveOff(key: String, o: Offset) {
+        prefs.edit().putFloat("${key}_x", o.x).putFloat("${key}_y", o.y).apply()
+    }
+
+    var offLtLb by remember { mutableStateOf(loadOff("lt_lb")) }
+    var offRtRb by remember { mutableStateOf(loadOff("rt_rb")) }
+    var offCenter by remember { mutableStateOf(loadOff("center")) }
+    var offDpad by remember { mutableStateOf(loadOff("dpad")) }
+    var offLStick by remember { mutableStateOf(loadOff("lstick")) }
+    var offRStick by remember { mutableStateOf(loadOff("rstick")) }
+    var offFace by remember { mutableStateOf(loadOff("face")) }
 
     // Live controller state (updated by multi-touch zones at up to 120Hz)
     var buttonMask by remember { mutableIntStateOf(0) }
@@ -160,18 +193,43 @@ fun GamepadScreen(
     var gyroRy by remember { mutableFloatStateOf(0f) }
     var rumbleStrength by remember { mutableFloatStateOf(0f) }
 
-    BackHandler { onExit() }
+    BackHandler {
+        if (editMode) editMode = false else onExit()
+    }
 
-    // Force Sensor Landscape + Keep Screen On while Gamepad is active
+    // Force Sensor Landscape + True Immersive Fullscreen (hide Android Status Bar & Nav Bar) + Keep Screen On
     DisposableEffect(Unit) {
         val activity = context as? Activity
+        val window = activity?.window
         val prevOrient = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val prevCutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && window != null) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else 0
+
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (window != null) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            val ctrl = WindowCompat.getInsetsController(window, view)
+            ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            ctrl.hide(WindowInsetsCompat.Type.systemBars())
+        }
         onDispose {
             client.setGamepadActive(false)
             activity?.requestedOrientation = prevOrient
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (window != null) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = prevCutout
+                    }
+                }
+                WindowCompat.getInsetsController(window, view).show(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 
@@ -186,9 +244,8 @@ fun GamepadScreen(
         val gyro = sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         val listener = object : SensorEventListener {
             override fun onSensorChanged(ev: SensorEvent) {
-                // Map yaw/pitch angular velocity to right-stick micro-offset
-                val dx = (-ev.values[2] * 0.42f).coerceIn(-0.85f, 0.85f)
-                val dy = (ev.values[0] * 0.42f).coerceIn(-0.85f, 0.85f)
+                val dx = (-ev.values[2] * 0.45f).coerceIn(-0.85f, 0.85f)
+                val dy = (ev.values[0] * 0.45f).coerceIn(-0.85f, 0.85f)
                 gyroRx = if (abs(dx) < 0.03f) 0f else dx
                 gyroRy = if (abs(dy) < 0.03f) 0f else dy
             }
@@ -204,7 +261,7 @@ fun GamepadScreen(
         }
     }
 
-    // PC Game Rumble -> Phone Vibrator
+    // PC Game Rumble -> Continuous Android VibrationEffect (works with Samsung/OneUI & held rumble)
     val vibrator = remember(context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
@@ -213,28 +270,66 @@ fun GamepadScreen(
             context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
     }
+
+    fun triggerPhoneRumble(amp255: Int, durationMs: Long = 2000L, loop: Boolean = true) {
+        if (vibrator == null || !vibrator.hasVibrator()) return
+        if (amp255 <= 10) {
+            vibrator.cancel()
+            return
+        }
+        val amp = amp255.coerceIn(25, 255)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val effect = if (loop) {
+                VibrationEffect.createWaveform(longArrayOf(0L, durationMs), intArrayOf(0, amp), 0)
+            } else {
+                VibrationEffect.createOneShot(durationMs, amp)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_MEDIA)
+                    .build()
+                vibrator.vibrate(effect, attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect, attrs)
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            vibrator.vibrate(durationMs)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { vibrator?.cancel() }
+    }
+
     LaunchedEffect(rumbleEnabled) {
+        var safetyJob: Job? = null
         client.gamepadRumble.collect { (large, small) ->
             val combined = ((large * 0.7f + small * 0.3f) / 255f).coerceIn(0f, 1f)
             rumbleStrength = combined
-            if (rumbleEnabled && vibrator != null && vibrator.hasVibrator()) {
-                if (combined < 0.04f) {
-                    vibrator.cancel()
-                } else {
-                    val amp = (combined * 255f).roundToInt().coerceIn(20, 255)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator.vibrate(VibrationEffect.createOneShot(90L, amp))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        vibrator.vibrate(90L)
-                    }
+            safetyJob?.cancel()
+            if (!rumbleEnabled || combined < 0.04f) {
+                vibrator?.cancel()
+            } else {
+                triggerPhoneRumble((combined * 255f).roundToInt(), 1800L, loop = true)
+                safetyJob = scope.launch {
+                    delay(1800L)
+                    vibrator?.cancel()
+                    rumbleStrength = 0f
                 }
             }
         }
     }
 
     // 120Hz binary state transmission loop
-    LaunchedEffect(connected, layout) {
+    val effectiveModeId = if (layout == GamepadLayout.PS5 && nativeDs4) 3 else layout.modeId
+    LaunchedEffect(connected, effectiveModeId) {
         if (!connected) return@LaunchedEffect
         var lastHash = Int.MIN_VALUE
         var idleTicks = 0
@@ -246,9 +341,9 @@ fun GamepadScreen(
             val irx = (effRx * 32767f).roundToInt().coerceIn(-32768, 32767)
             val iry = (effRy * 32767f).roundToInt().coerceIn(-32768, 32767)
 
-            val h = (((((layout.modeId * 31 + buttonMask) * 31 + ltValue) * 31 + rtValue) * 31 + ilx) * 31 + ily) * 31 + irx * 17 + iry
+            val h = (((((effectiveModeId * 31 + buttonMask) * 31 + ltValue) * 31 + rtValue) * 31 + ilx) * 31 + ily) * 31 + irx * 17 + iry
             if (h != lastHash || idleTicks >= 12) {
-                client.sendGamepadState(layout.modeId, buttonMask, ltValue, rtValue, ilx, ily, irx, iry)
+                client.sendGamepadState(effectiveModeId, buttonMask, ltValue, rtValue, ilx, ily, irx, iry)
                 lastHash = h
                 idleTicks = 0
             } else {
@@ -269,43 +364,80 @@ fun GamepadScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0D12))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .displayCutoutPadding()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Top HUD Strip: Layout Switcher, Gyro, Rumble, Status & Exit
+        // Top HUD Strip: Layout Switcher, Customize HUD, Gyro, Rumble, Status & Exit
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Outlined.SportsEsports, contentDescription = null, tint = layout.accent, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.SportsEsports, contentDescription = null, tint = layout.accent, modifier = Modifier.size(17.dp))
                 GamepadLayout.entries.forEach { item ->
                     val sel = layout == item
                     Surface(
-                        onClick = { layout = item },
+                        onClick = {
+                            layout = item
+                            prefs.edit().putString("layout", item.name).apply()
+                        },
                         shape = CircleShape,
                         color = if (sel) item.accent.copy(alpha = 0.22f) else OneColors.Surface,
                         border = BorderStroke(1.dp, if (sel) item.accent else OneColors.BorderSubtle)
                     ) {
                         Text(
                             text = item.label,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
                             color = if (sel) item.accent else OneColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (layout == GamepadLayout.PS5) {
+                    Surface(
+                        onClick = {
+                            nativeDs4 = !nativeDs4
+                            prefs.edit().putBoolean("native_ds4", nativeDs4).apply()
+                        },
+                        shape = CircleShape,
+                        color = if (nativeDs4) layout.accent.copy(alpha = 0.22f) else OneColors.Surface,
+                        border = BorderStroke(1.dp, if (nativeDs4) layout.accent else OneColors.BorderSubtle)
+                    ) {
+                        Text(
+                            text = if (nativeDs4) "DS4 Native" else "XInput+Rumble",
+                            fontSize = 10.5.sp,
+                            color = if (nativeDs4) layout.accent else OneColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Surface(
+                    onClick = { editMode = !editMode },
+                    shape = CircleShape,
+                    color = if (editMode) OneColors.Warning.copy(alpha = 0.2f) else OneColors.Surface,
+                    border = BorderStroke(1.dp, if (editMode) OneColors.Warning else OneColors.BorderSubtle)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Outlined.Tune, contentDescription = null, tint = if (editMode) OneColors.Warning else OneColors.TextSecondary, modifier = Modifier.size(13.dp))
+                        Text(if (editMode) "Done Edit" else "Edit HUD", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (editMode) OneColors.Warning else OneColors.TextSecondary)
+                    }
+                }
                 Surface(
                     onClick = { gyroEnabled = !gyroEnabled },
                     shape = CircleShape,
@@ -313,24 +445,28 @@ fun GamepadScreen(
                     border = BorderStroke(1.dp, if (gyroEnabled) layout.accent else OneColors.BorderSubtle)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(Icons.Outlined.Sensors, contentDescription = null, tint = if (gyroEnabled) layout.accent else OneColors.TextMuted, modifier = Modifier.size(13.dp))
                         Text("Gyro", fontSize = 11.sp, color = if (gyroEnabled) layout.accent else OneColors.TextSecondary)
                     }
                 }
                 Surface(
-                    onClick = { rumbleEnabled = !rumbleEnabled },
+                    onClick = {
+                        rumbleEnabled = !rumbleEnabled
+                        prefs.edit().putBoolean("rumble_enabled", rumbleEnabled).apply()
+                        if (!rumbleEnabled) vibrator?.cancel()
+                    },
                     shape = CircleShape,
                     color = if (rumbleEnabled) layout.accent.copy(alpha = 0.2f) else OneColors.Surface,
                     border = BorderStroke(1.dp, if (rumbleEnabled) layout.accent else OneColors.BorderSubtle)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(Icons.Outlined.Vibration, contentDescription = null, tint = if (rumbleStrength > 0.1f) OneColors.Warning else if (rumbleEnabled) layout.accent else OneColors.TextMuted, modifier = Modifier.size(13.dp))
                         Text("Rumble", fontSize = 11.sp, color = if (rumbleEnabled) layout.accent else OneColors.TextSecondary)
@@ -342,7 +478,7 @@ fun GamepadScreen(
                     border = BorderStroke(1.dp, if (connected) OneColors.Success.copy(alpha = 0.5f) else OneColors.DangerBorder)
                 ) {
                     Text(
-                        text = if (connected) "120Hz LIVE" else "OFFLINE",
+                        text = if (connected) "120Hz" else "OFFLINE",
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
@@ -357,9 +493,9 @@ fun GamepadScreen(
                     border = BorderStroke(1.dp, OneColors.BorderStrong)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         Icon(Icons.Outlined.Close, contentDescription = "Exit", tint = OneColors.TextPrimary, modifier = Modifier.size(13.dp))
                         Text("Exit", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
@@ -368,119 +504,255 @@ fun GamepadScreen(
             }
         }
 
-        // Shoulder Triggers & Bumpers Row
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                HoldShoulderButton(layout.lt, ltValue > 0, layout.accent, 82.dp) { down ->
-                    if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    ltValue = if (down) 255 else 0
-                }
-                HoldShoulderButton(layout.lb, (buttonMask and BTN_LB) != 0, layout.accent, 76.dp) { down ->
-                    setBit(BTN_LB, down)
-                }
-            }
-
-            // Center Menu / Home / Options Strip
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                HoldPillButton(layout.backLabel, (buttonMask and BTN_BACK) != 0, layout.accent) { setBit(BTN_BACK, it) }
-                HoldPillButton(layout.homeLabel, (buttonMask and BTN_GUIDE) != 0, layout.accent) { setBit(BTN_GUIDE, it) }
-                HoldPillButton(layout.startLabel, (buttonMask and BTN_START) != 0, layout.accent) { setBit(BTN_START, it) }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                HoldShoulderButton(layout.rb, (buttonMask and BTN_RB) != 0, layout.accent, 76.dp) { down ->
-                    setBit(BTN_RB, down)
-                }
-                HoldShoulderButton(layout.rt, rtValue > 0, layout.accent, 82.dp) { down ->
-                    if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    rtValue = if (down) 255 else 0
+        // Expandable HUD Customizer Bar (Drag any cluster + Resize Scale + Opacity + Deadzone + Test Rumble + Reset)
+        AnimatedVisibility(visible = editMode) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.Surface,
+                border = BorderStroke(1.dp, OneColors.Warning.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("Drag any control to move", fontSize = 11.sp, color = OneColors.Warning, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Text("Size ${(hudScale * 100).roundToInt()}%", fontSize = 10.5.sp, color = OneColors.TextSecondary, modifier = Modifier.width(60.dp))
+                        Slider(
+                            value = hudScale,
+                            onValueChange = { hudScale = it },
+                            onValueChangeFinished = { prefs.edit().putFloat("hud_scale", hudScale).apply() },
+                            valueRange = 0.70f..1.35f,
+                            modifier = Modifier.weight(1f).height(22.dp)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Text("Alpha ${(hudOpacity * 100).roundToInt()}%", fontSize = 10.5.sp, color = OneColors.TextSecondary, modifier = Modifier.width(66.dp))
+                        Slider(
+                            value = hudOpacity,
+                            onValueChange = { hudOpacity = it },
+                            onValueChangeFinished = { prefs.edit().putFloat("hud_opacity", hudOpacity).apply() },
+                            valueRange = 0.35f..1.0f,
+                            modifier = Modifier.weight(1f).height(22.dp)
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Text("Dead ${(stickDeadzone * 100).roundToInt()}%", fontSize = 10.5.sp, color = OneColors.TextSecondary, modifier = Modifier.width(56.dp))
+                        Slider(
+                            value = stickDeadzone,
+                            onValueChange = { stickDeadzone = it },
+                            onValueChangeFinished = { prefs.edit().putFloat("stick_deadzone", stickDeadzone).apply() },
+                            valueRange = 0.03f..0.25f,
+                            modifier = Modifier.weight(1f).height(22.dp)
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { triggerPhoneRumble(220, 260L, loop = false) },
+                        modifier = Modifier.height(28.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                    ) {
+                        Text("Test Rumble", fontSize = 10.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            offLtLb = Offset.Zero; saveOff("lt_lb", Offset.Zero)
+                            offRtRb = Offset.Zero; saveOff("rt_rb", Offset.Zero)
+                            offCenter = Offset.Zero; saveOff("center", Offset.Zero)
+                            offDpad = Offset.Zero; saveOff("dpad", Offset.Zero)
+                            offLStick = Offset.Zero; saveOff("lstick", Offset.Zero)
+                            offRStick = Offset.Zero; saveOff("rstick", Offset.Zero)
+                            offFace = Offset.Zero; saveOff("face", Offset.Zero)
+                            hudScale = 1.0f; hudOpacity = 1.0f; stickDeadzone = 0.08f
+                            prefs.edit()
+                                .putFloat("hud_scale", 1.0f)
+                                .putFloat("hud_opacity", 1.0f)
+                                .putFloat("stick_deadzone", 0.08f)
+                                .apply()
+                        },
+                        modifier = Modifier.height(28.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                    ) {
+                        Text("Reset", fontSize = 10.5.sp)
+                    }
                 }
             }
         }
 
-        // Main Ergonomic Dual-Stick + D-Pad + Face Buttons Deck
+        // Shoulder Triggers & Bumpers Row (Draggable)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp)
+                .alpha(hudOpacity),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DraggableCluster("lt_lb", editMode, offLtLb, { offLtLb += it }, { saveOff("lt_lb", offLtLb) }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HoldShoulderButton(layout.lt, ltValue > 0, layout.accent, (80f * hudScale).dp, (36f * hudScale).dp, editMode) { down ->
+                        if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        ltValue = if (down) 255 else 0
+                    }
+                    HoldShoulderButton(layout.lb, (buttonMask and BTN_LB) != 0, layout.accent, (74f * hudScale).dp, (36f * hudScale).dp, editMode) { down ->
+                        setBit(BTN_LB, down)
+                    }
+                }
+            }
+
+            DraggableCluster("center", editMode, offCenter, { offCenter += it }, { saveOff("center", offCenter) }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HoldPillButton(layout.backLabel, (buttonMask and BTN_BACK) != 0, layout.accent, editMode) { setBit(BTN_BACK, it) }
+                    HoldPillButton(layout.homeLabel, (buttonMask and BTN_GUIDE) != 0, layout.accent, editMode) { setBit(BTN_GUIDE, it) }
+                    HoldPillButton(layout.startLabel, (buttonMask and BTN_START) != 0, layout.accent, editMode) { setBit(BTN_START, it) }
+                }
+            }
+
+            DraggableCluster("rt_rb", editMode, offRtRb, { offRtRb += it }, { saveOff("rt_rb", offRtRb) }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HoldShoulderButton(layout.rb, (buttonMask and BTN_RB) != 0, layout.accent, (74f * hudScale).dp, (36f * hudScale).dp, editMode) { down ->
+                        setBit(BTN_RB, down)
+                    }
+                    HoldShoulderButton(layout.rt, rtValue > 0, layout.accent, (80f * hudScale).dp, (36f * hudScale).dp, editMode) { down ->
+                        if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        rtValue = if (down) 255 else 0
+                    }
+                }
+            }
+        }
+
+        // Main Ergonomic Dual-Stick + D-Pad + Face Buttons Deck (Each cluster individually draggable & scalable)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+                .alpha(hudOpacity),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left Side: D-Pad + Left Analog Stick (Xbox/Switch style or PS5 side-by-side)
             Row(
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                DpadCluster(
-                    accent = layout.accent,
-                    mask = buttonMask,
-                    onDpad = { u, d, l, r ->
-                        var m = buttonMask and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT).inv()
-                        if (u) m = m or BTN_DPAD_UP
-                        if (d) m = m or BTN_DPAD_DOWN
-                        if (l) m = m or BTN_DPAD_LEFT
-                        if (r) m = m or BTN_DPAD_RIGHT
-                        if ((m and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT)) !=
-                            (buttonMask and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT))
-                        ) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        }
-                        buttonMask = m
-                    }
-                )
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    AnalogThumbstick(
-                        label = "L",
+                DraggableCluster("dpad", editMode, offDpad, { offDpad += it }, { saveOff("dpad", offDpad) }) {
+                    DpadCluster(
                         accent = layout.accent,
-                        size = 128.dp,
-                        onMove = { x, y ->
-                            lxNorm = x
-                            lyNorm = y
+                        mask = buttonMask,
+                        scale = hudScale,
+                        editMode = editMode,
+                        onDpad = { u, d, l, r ->
+                            var m = buttonMask and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT).inv()
+                            if (u) m = m or BTN_DPAD_UP
+                            if (d) m = m or BTN_DPAD_DOWN
+                            if (l) m = m or BTN_DPAD_LEFT
+                            if (r) m = m or BTN_DPAD_RIGHT
+                            if ((m and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT)) !=
+                                (buttonMask and (BTN_DPAD_UP or BTN_DPAD_DOWN or BTN_DPAD_LEFT or BTN_DPAD_RIGHT))
+                            ) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            }
+                            buttonMask = m
                         }
                     )
-                    HoldPillButton("L3", (buttonMask and BTN_L3) != 0, layout.accent) { setBit(BTN_L3, it) }
+                }
+
+                DraggableCluster("lstick", editMode, offLStick, { offLStick += it }, { saveOff("lstick", offLStick) }) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        AnalogThumbstick(
+                            label = "L",
+                            accent = layout.accent,
+                            size = (126f * hudScale).dp,
+                            deadzone = stickDeadzone,
+                            editMode = editMode,
+                            onMove = { x, y ->
+                                lxNorm = x
+                                lyNorm = y
+                            }
+                        )
+                        HoldPillButton("L3", (buttonMask and BTN_L3) != 0, layout.accent, editMode) { setBit(BTN_L3, it) }
+                    }
                 }
             }
 
-            // Right Side: Right Analog Stick + 4 Action Face Buttons
             Row(
                 modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    AnalogThumbstick(
-                        label = "R",
-                        accent = layout.accent,
-                        size = 128.dp,
-                        onMove = { x, y ->
-                            rxNorm = x
-                            ryNorm = y
-                        }
-                    )
-                    HoldPillButton("R3", (buttonMask and BTN_R3) != 0, layout.accent) { setBit(BTN_R3, it) }
+                DraggableCluster("rstick", editMode, offRStick, { offRStick += it }, { saveOff("rstick", offRStick) }) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        AnalogThumbstick(
+                            label = "R",
+                            accent = layout.accent,
+                            size = (126f * hudScale).dp,
+                            deadzone = stickDeadzone,
+                            editMode = editMode,
+                            onMove = { x, y ->
+                                rxNorm = x
+                                ryNorm = y
+                            }
+                        )
+                        HoldPillButton("R3", (buttonMask and BTN_R3) != 0, layout.accent, editMode) { setBit(BTN_R3, it) }
+                    }
                 }
 
-                FaceButtonDiamond(
-                    layout = layout,
-                    mask = buttonMask,
-                    onButton = { bit, down -> setBit(bit, down) }
-                )
+                DraggableCluster("face", editMode, offFace, { offFace += it }, { saveOff("face", offFace) }) {
+                    FaceButtonDiamond(
+                        layout = layout,
+                        mask = buttonMask,
+                        scale = hudScale,
+                        editMode = editMode,
+                        onButton = { bit, down -> setBit(bit, down) }
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun DraggableCluster(
+    key: String,
+    editMode: Boolean,
+    offset: Offset,
+    onDragDelta: (Offset) -> Unit,
+    onDragEnd: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(offset.x.roundToInt(), offset.y.roundToInt()) }
+            .then(
+                if (editMode) {
+                    Modifier
+                        .border(1.dp, OneColors.Warning.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .background(OneColors.Warning.copy(alpha = 0.06f), RoundedCornerShape(14.dp))
+                        .padding(4.dp)
+                        .pointerInput(key) {
+                            detectDragGestures(
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onDragDelta(dragAmount)
+                                },
+                                onDragEnd = onDragEnd,
+                                onDragCancel = onDragEnd
+                            )
+                        }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        content()
     }
 }
 
@@ -490,29 +762,33 @@ private fun HoldShoulderButton(
     pressed: Boolean,
     accent: Color,
     width: Dp,
+    height: Dp,
+    editMode: Boolean,
     onPressChange: (Boolean) -> Unit,
 ) {
     Box(
         modifier = Modifier
             .width(width)
-            .height(38.dp)
+            .height(height)
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) accent.copy(alpha = 0.28f) else OneColors.Surface)
             .border(1.5.dp, if (pressed) accent else OneColors.BorderStrong, RoundedCornerShape(10.dp))
-            .pointerInput(label) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    onPressChange(true)
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) {
-                            onPressChange(false)
-                            break
+            .then(
+                if (editMode) Modifier else Modifier.pointerInput(label) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressChange(true)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) {
+                                onPressChange(false)
+                                break
+                            }
+                            ev.changes.forEach { it.consume() }
                         }
-                        ev.changes.forEach { it.consume() }
                     }
                 }
-            },
+            ),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -529,6 +805,7 @@ private fun HoldPillButton(
     label: String,
     pressed: Boolean,
     accent: Color,
+    editMode: Boolean,
     onPressChange: (Boolean) -> Unit,
 ) {
     Box(
@@ -537,20 +814,22 @@ private fun HoldPillButton(
             .clip(CircleShape)
             .background(if (pressed) accent.copy(alpha = 0.28f) else OneColors.Surface)
             .border(1.dp, if (pressed) accent else OneColors.BorderSubtle, CircleShape)
-            .pointerInput(label) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    onPressChange(true)
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) {
-                            onPressChange(false)
-                            break
+            .then(
+                if (editMode) Modifier else Modifier.pointerInput(label) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressChange(true)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) {
+                                onPressChange(false)
+                                break
+                            }
+                            ev.changes.forEach { it.consume() }
                         }
-                        ev.changes.forEach { it.consume() }
                     }
                 }
-            }
+            )
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -568,6 +847,8 @@ private fun AnalogThumbstick(
     label: String,
     accent: Color,
     size: Dp,
+    deadzone: Float,
+    editMode: Boolean,
     onMove: (Float, Float) -> Unit,
 ) {
     val density = LocalDensity.current
@@ -581,57 +862,55 @@ private fun AnalogThumbstick(
     Box(
         modifier = Modifier
             .size(size)
-            .pointerInput(label) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val center = Offset(radiusPx, radiusPx)
-                    active = true
+            .then(
+                if (editMode) Modifier else Modifier.pointerInput(label, size, deadzone) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val center = Offset(radiusPx, radiusPx)
+                        active = true
 
-                    fun update(pos: Offset) {
-                        val delta = pos - center
-                        val dist = hypot(delta.x, delta.y)
-                        val clamped = if (dist > maxTravel) {
-                            Offset(delta.x * (maxTravel / dist), delta.y * (maxTravel / dist))
-                        } else {
-                            delta
+                        fun update(pos: Offset) {
+                            val delta = pos - center
+                            val dist = hypot(delta.x, delta.y)
+                            val clamped = if (dist > maxTravel) {
+                                Offset(delta.x * (maxTravel / dist), delta.y * (maxTravel / dist))
+                            } else {
+                                delta
+                            }
+                            knobOffset = clamped
+                            val nx = (clamped.x / maxTravel).coerceIn(-1f, 1f)
+                            val ny = (-clamped.y / maxTravel).coerceIn(-1f, 1f)
+                            val mag = hypot(nx, ny)
+                            if (mag < deadzone) {
+                                onMove(0f, 0f)
+                            } else {
+                                onMove(nx, ny)
+                            }
                         }
-                        knobOffset = clamped
-                        val nx = (clamped.x / maxTravel).coerceIn(-1f, 1f)
-                        val ny = (-clamped.y / maxTravel).coerceIn(-1f, 1f) // +1 = UP for XInput
-                        val mag = hypot(nx, ny)
-                        if (mag < 0.08f) {
-                            onMove(0f, 0f)
-                        } else {
-                            onMove(nx, ny)
-                        }
-                    }
 
-                    update(down.position)
-                    down.consume()
+                        update(down.position)
+                        down.consume()
 
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val p = ev.changes.firstOrNull { it.id == down.id }
-                        if (p == null || !p.pressed) {
-                            active = false
-                            knobOffset = Offset.Zero
-                            onMove(0f, 0f)
-                            break
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val p = ev.changes.firstOrNull { it.id == down.id }
+                            if (p == null || !p.pressed) {
+                                active = false
+                                knobOffset = Offset.Zero
+                                onMove(0f, 0f)
+                                break
+                            }
+                            update(p.position)
+                            p.consume()
                         }
-                        update(p.position)
-                        p.consume()
                     }
                 }
-            },
+            ),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val c = Offset(this.size.width / 2f, this.size.height / 2f)
-            drawCircle(
-                color = Color(0xFF141A23),
-                radius = radiusPx,
-                center = c
-            )
+            drawCircle(color = Color(0xFF141A23), radius = radiusPx, center = c)
             drawCircle(
                 color = if (active) accent else Color(0xFF2B3544),
                 radius = radiusPx - 2f,
@@ -664,38 +943,43 @@ private fun AnalogThumbstick(
 private fun DpadCluster(
     accent: Color,
     mask: Int,
+    scale: Float,
+    editMode: Boolean,
     onDpad: (Boolean, Boolean, Boolean, Boolean) -> Unit,
 ) {
-    val size = 136.dp
+    val size = (134f * scale).dp
+    val keySize = (39f * scale).dp
     val density = LocalDensity.current
     val halfPx = with(density) { (size / 2).toPx() }
 
     Box(
         modifier = Modifier
             .size(size)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    fun eval(pos: Offset) {
-                        val dx = pos.x - halfPx
-                        val dy = pos.y - halfPx
-                        val dead = halfPx * 0.22f
-                        onDpad(dy < -dead, dy > dead, dx < -dead, dx > dead)
-                    }
-                    eval(down.position)
-                    down.consume()
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val p = ev.changes.firstOrNull { it.id == down.id }
-                        if (p == null || !p.pressed) {
-                            onDpad(false, false, false, false)
-                            break
+            .then(
+                if (editMode) Modifier else Modifier.pointerInput(scale) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        fun eval(pos: Offset) {
+                            val dx = pos.x - halfPx
+                            val dy = pos.y - halfPx
+                            val dead = halfPx * 0.22f
+                            onDpad(dy < -dead, dy > dead, dx < -dead, dx > dead)
                         }
-                        eval(p.position)
-                        p.consume()
+                        eval(down.position)
+                        down.consume()
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val p = ev.changes.firstOrNull { it.id == down.id }
+                            if (p == null || !p.pressed) {
+                                onDpad(false, false, false, false)
+                                break
+                            }
+                            eval(p.position)
+                            p.consume()
+                        }
                     }
                 }
-            },
+            ),
         contentAlignment = Alignment.Center
     ) {
         val up = (mask and BTN_DPAD_UP) != 0
@@ -703,23 +987,23 @@ private fun DpadCluster(
         val left = (mask and BTN_DPAD_LEFT) != 0
         val right = (mask and BTN_DPAD_RIGHT) != 0
 
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            DpadKey("▲", up, accent)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                DpadKey("◀", left, accent)
-                Box(Modifier.size(34.dp).clip(CircleShape).background(Color(0xFF141A23)))
-                DpadKey("▶", right, accent)
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            DpadKey("▲", up, accent, keySize)
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                DpadKey("◀", left, accent, keySize)
+                Box(Modifier.size((32f * scale).dp).clip(CircleShape).background(Color(0xFF141A23)))
+                DpadKey("▶", right, accent, keySize)
             }
-            DpadKey("▼", down, accent)
+            DpadKey("▼", down, accent, keySize)
         }
     }
 }
 
 @Composable
-private fun DpadKey(symbol: String, pressed: Boolean, accent: Color) {
+private fun DpadKey(symbol: String, pressed: Boolean, accent: Color, keySize: Dp) {
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(keySize)
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) accent.copy(alpha = 0.3f) else OneColors.Surface)
             .border(1.5.dp, if (pressed) accent else OneColors.BorderStrong, RoundedCornerShape(10.dp)),
@@ -733,6 +1017,8 @@ private fun DpadKey(symbol: String, pressed: Boolean, accent: Color) {
 private fun FaceButtonDiamond(
     layout: GamepadLayout,
     mask: Int,
+    scale: Float,
+    editMode: Boolean,
     onButton: (Int, Boolean) -> Unit,
 ) {
     val southColor = when (layout) {
@@ -755,14 +1041,15 @@ private fun FaceButtonDiamond(
         GamepadLayout.XBOX -> Color(0xFFFFC83D)
         GamepadLayout.NINTENDO -> Color(0xFF38D46A)
     }
+    val btnSize = (46f * scale).dp
 
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        FaceCircleButton(layout.north, (mask and BTN_NORTH) != 0, northColor) { onButton(BTN_NORTH, it) }
-        Row(horizontalArrangement = Arrangement.spacedBy(38.dp), verticalAlignment = Alignment.CenterVertically) {
-            FaceCircleButton(layout.west, (mask and BTN_WEST) != 0, westColor) { onButton(BTN_WEST, it) }
-            FaceCircleButton(layout.east, (mask and BTN_EAST) != 0, eastColor) { onButton(BTN_EAST, it) }
+        FaceCircleButton(layout.north, (mask and BTN_NORTH) != 0, northColor, btnSize, editMode) { onButton(BTN_NORTH, it) }
+        Row(horizontalArrangement = Arrangement.spacedBy((36f * scale).dp), verticalAlignment = Alignment.CenterVertically) {
+            FaceCircleButton(layout.west, (mask and BTN_WEST) != 0, westColor, btnSize, editMode) { onButton(BTN_WEST, it) }
+            FaceCircleButton(layout.east, (mask and BTN_EAST) != 0, eastColor, btnSize, editMode) { onButton(BTN_EAST, it) }
         }
-        FaceCircleButton(layout.south, (mask and BTN_SOUTH) != 0, southColor) { onButton(BTN_SOUTH, it) }
+        FaceCircleButton(layout.south, (mask and BTN_SOUTH) != 0, southColor, btnSize, editMode) { onButton(BTN_SOUTH, it) }
     }
 }
 
@@ -771,28 +1058,32 @@ private fun FaceCircleButton(
     label: String,
     pressed: Boolean,
     tint: Color,
+    btnSize: Dp,
+    editMode: Boolean,
     onPressChange: (Boolean) -> Unit,
 ) {
     Box(
         modifier = Modifier
-            .size(48.dp)
+            .size(btnSize)
             .clip(CircleShape)
             .background(if (pressed) tint.copy(alpha = 0.35f) else OneColors.Surface)
             .border(2.dp, if (pressed) tint else tint.copy(alpha = 0.55f), CircleShape)
-            .pointerInput(label) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    onPressChange(true)
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) {
-                            onPressChange(false)
-                            break
+            .then(
+                if (editMode) Modifier else Modifier.pointerInput(label) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressChange(true)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) {
+                                onPressChange(false)
+                                break
+                            }
+                            ev.changes.forEach { it.consume() }
                         }
-                        ev.changes.forEach { it.consume() }
                     }
                 }
-            },
+            ),
         contentAlignment = Alignment.Center
     ) {
         Text(
