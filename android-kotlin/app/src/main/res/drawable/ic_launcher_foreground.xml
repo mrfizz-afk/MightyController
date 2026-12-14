@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle glow ring -->
+    <path
+        android:strokeColor="#2800D2B4"
+        android:strokeWidth="8"
+        android:pathData="M54,28 A26,26 0 1,1 53.99,28 Z" />
+    <!-- Outer "C" control arc (gap on top-right) -->
+    <path
+        android:strokeColor="#00D2B4"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:pathData="M71.5,33.5 A26.5,26.5 0 1,0 74.8,70.2" />
+    <!-- Bridge line connecting Phone node to PC/Cursor node -->
+    <path
+        android:strokeColor="#F0F8FF"
+        android:strokeWidth="6.8"
+        android:strokeLineCap="round"
+        android:pathData="M43,65 L69,39" />
+    <!-- Bright teal top-right node -->
+    <path
+        android:fillColor="#38F2D8"
+        android:pathData="M69,32.5 A6.5,6.5 0 1,1 68.99,32.5 Z" />
+    <!-- Crisp white bottom-left anchor dot -->
+    <path
+        android:fillColor="#F4F8FC"
+        android:pathData="M43,59.5 A5.5,5.5 0 1,1 42.99,59.5 Z" />
+</vector>

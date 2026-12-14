@@ -32,6 +32,7 @@ vigem-client = { version = "0.1", features = ["unstable_ds4", "unstable_xtarget_
 
 [build-dependencies]
 slint-build = "1.19.0"
+winresource = "0.1"
 
 [profile.dev]
 opt-level = 2
