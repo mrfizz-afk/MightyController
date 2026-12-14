@@ -39,23 +39,138 @@ component ControlChip inherits Rectangle {
     }
 }
 
+export component InteractivePhoneSurface inherits Rectangle {
+    in property <bool> mirror-active: false;
+    in property <string> mirror-status: "No ADB phone detected";
+    in property <image> mirror-frame;
+    in property <int> frame-w: 1080;
+    in property <int> frame-h: 2400;
+    in property <bool> fullscreen-mode: false;
+
+    callback phone-tap(float, float);
+    callback phone-swipe(float, float, float, float);
+
+    private property <float> press-nx: 0.0;
+    private property <float> press-ny: 0.0;
+    private property <bool> show-touch-dot: false;
+    private property <length> touch-dot-x: 0px;
+    private property <length> touch-dot-y: 0px;
+
+    private property <float> img-ar: max(1, root.frame-w) / max(1, root.frame-h);
+    private property <float> box-ar: (self.width / 1px) / max(1.0, self.height / 1px);
+    private property <length> ren-w: self.box-ar > self.img-ar ? self.height * self.img-ar : self.width;
+    private property <length> ren-h: self.box-ar > self.img-ar ? self.height : self.width / self.img-ar;
+    private property <length> off-x: (self.width - self.ren-w) / 2;
+    private property <length> off-y: (self.height - self.ren-h) / 2;
+
+    background: root.fullscreen-mode ? #000000 : Theme.bg-canvas;
+    clip: true;
+
+    if root.mirror-active : Image {
+        width: 100%;
+        height: 100%;
+        source: root.mirror-frame;
+        image-fit: contain;
+    }
+
+    if !root.mirror-active : VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding: 20px;
+
+        Text {
+            text: "Phone Screen Preview";
+            color: Theme.text-primary;
+            font-size: Theme.font-md;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.mirror-status;
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+
+    if root.mirror-active && root.show-touch-dot : Rectangle {
+        x: root.touch-dot-x - 9px;
+        y: root.touch-dot-y - 9px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #00D2B444;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+
+    screen-ta := TouchArea {
+        enabled: root.mirror-active;
+        mouse-cursor: crosshair;
+        pointer-event(ev) => {
+            let nx = clamp((self.mouse-x - root.off-x) / max(1px, root.ren-w), 0.0, 1.0);
+            let ny = clamp((self.mouse-y - root.off-y) / max(1px, root.ren-h), 0.0, 1.0);
+            if (ev.kind == PointerEventKind.down) {
+                root.press-nx = nx;
+                root.press-ny = ny;
+                root.touch-dot-x = self.mouse-x;
+                root.touch-dot-y = self.mouse-y;
+                root.show-touch-dot = true;
+            } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                root.touch-dot-x = self.mouse-x;
+                root.touch-dot-y = self.mouse-y;
+            } else if (ev.kind == PointerEventKind.up) {
+                root.show-touch-dot = false;
+                let dx = abs(nx - root.press-nx);
+                let dy = abs(ny - root.press-ny);
+                if (dx + dy > 0.025) {
+                    root.phone-swipe(root.press-nx, root.press-ny, nx, ny);
+                } else {
+                    root.phone-tap(nx, ny);
+                }
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.show-touch-dot = false;
+            }
+        }
+        scroll-event(ev) => {
+            let sx = clamp((self.mouse-x - root.off-x) / max(1px, root.ren-w), 0.0, 1.0);
+            let sy = clamp((self.mouse-y - root.off-y) / max(1px, root.ren-h), 0.0, 1.0);
+            if (ev.delta-y > 0px) {
+                root.phone-swipe(sx, sy, sx, min(0.95, sy + 0.18));
+                return accept;
+            } else if (ev.delta-y < 0px) {
+                root.phone-swipe(sx, sy, sx, max(0.05, sy - 0.18));
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 export component PhoneMirrorView inherits ScrollView {
     in property <bool> mirror-active: false;
     in property <string> mirror-serial: "";
     in property <string> mirror-status: "No ADB phone detected";
     in property <image> mirror-frame;
+    in property <int> mirror-frame-w: 1080;
+    in property <int> mirror-frame-h: 2400;
     in property <int> mirror-fps: 0;
     in property <int> mirror-resolution: 720;
     in property <int> mirror-target-fps: 30;
+    in property <bool> mirror-fast-touch: false;
     in property <[string]> mirror-adb-devices: [];
+    in-out property <bool> mirror-fullscreen: false;
 
     in-out property <string> adb-ip-input: "";
     in-out property <string> phone-text-input: "";
     private property <bool> adb-dropdown-open: false;
-
-    // Pointer drag state for click vs swipe
-    property <float> press-nx: 0.0;
-    property <float> press-ny: 0.0;
+    private property <length> preview-width: 286px;
+    private property <length> preview-height: 530px;
+    private property <length> drag-start-w: 286px;
+    private property <length> drag-start-h: 530px;
+    private property <length> drag-start-x: 0px;
+    private property <length> drag-start-y: 0px;
 
     callback toggle-mirror();
     callback refresh-adb();
@@ -113,6 +228,14 @@ export component PhoneMirrorView inherits ScrollView {
                 }
                 VerticalLayout {
                     alignment: center;
+                    ControlChip {
+                        label: "Fullscreen";
+                        enabled: root.mirror-active;
+                        clicked => { root.mirror-fullscreen = true; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
                     ActionButton {
                         label: root.mirror-active ? "Stop Mirror" : "Start Mirror";
                         variant: root.mirror-active ? "danger" : "primary";
@@ -122,35 +245,79 @@ export component PhoneMirrorView inherits ScrollView {
             }
         }
 
-        // Main 2-column workspace: Phone Frame (left) + Control Dock (right)
+        // Main 2-column workspace: Resizable Phone Frame (left) + Control Dock (right)
         HorizontalLayout {
             spacing: Theme.space-lg;
             alignment: stretch;
 
-            // Left: Interactive Phone Bezel Canvas
+            // Left: Resizable Interactive Phone Bezel Canvas
             SurfacePanel {
-                width: 310px;
+                width: root.preview-width + 32px;
 
                 VerticalLayout {
                     padding: Theme.space-md;
                     spacing: Theme.space-sm;
                     alignment: center;
 
-                    // Phone Screen Viewport (click to tap, drag to swipe)
+                    // Size Presets + Fullscreen row
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            ControlChip {
+                                label: "S";
+                                variant: root.preview-width <= 245px ? "primary" : "secondary";
+                                clicked => {
+                                    root.preview-width = 240px;
+                                    root.preview-height = 440px;
+                                }
+                            }
+                            ControlChip {
+                                label: "M";
+                                variant: root.preview-width > 245px && root.preview-width <= 325px ? "primary" : "secondary";
+                                clicked => {
+                                    root.preview-width = 286px;
+                                    root.preview-height = 530px;
+                                }
+                            }
+                            ControlChip {
+                                label: "L";
+                                variant: root.preview-width > 325px ? "primary" : "secondary";
+                                clicked => {
+                                    root.preview-width = 360px;
+                                    root.preview-height = 660px;
+                                }
+                            }
+                        }
+
+                        ControlChip {
+                            label: root.mirror-fast-touch ? "<5ms Touch" : "ADB Touch";
+                            variant: root.mirror-fast-touch ? "primary" : "secondary";
+                            clicked => { root.mirror-fullscreen = root.mirror-active; }
+                        }
+                    }
+
+                    // Phone Screen Viewport (exact aspect-mapped touch + corner resize handle)
                     Rectangle {
-                        width: 278px;
-                        height: 520px;
+                        width: root.preview-width;
+                        height: root.preview-height;
                         border-radius: 18px;
-                        background: Theme.bg-canvas;
                         border-width: 2px;
                         border-color: root.mirror-active ? Theme.accent-border : Theme.border-strong;
                         clip: true;
 
-                        if root.mirror-active : Image {
+                        InteractivePhoneSurface {
                             width: 100%;
                             height: 100%;
-                            source: root.mirror-frame;
-                            image-fit: contain;
+                            mirror-active: root.mirror-active;
+                            mirror-status: root.mirror-status;
+                            mirror-frame: root.mirror-frame;
+                            frame-w: root.mirror-frame-w;
+                            frame-h: root.mirror-frame-h;
+                            phone-tap(nx, ny) => { root.phone-tap(nx, ny); }
+                            phone-swipe(x1, y1, x2, y2) => { root.phone-swipe(x1, y1, x2, y2); }
                         }
 
                         if root.mirror-active : Rectangle {
@@ -172,57 +339,36 @@ export component PhoneMirrorView inherits ScrollView {
                             }
                         }
 
-                        if !root.mirror-active : VerticalLayout {
-                            alignment: center;
-                            spacing: 8px;
-                            padding: 20px;
-
+                        // Bottom-right corner drag-resize handle
+                        Rectangle {
+                            x: parent.width - 20px;
+                            y: parent.height - 20px;
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 4px;
+                            background: resize-ta.has-hover || resize-ta.pressed ? Theme.accent : #0B1016AA;
                             Text {
-                                text: "Phone Screen Preview";
-                                color: Theme.text-primary;
-                                font-size: Theme.font-md;
-                                font-weight: 600;
+                                text: "↘";
+                                color: resize-ta.has-hover || resize-ta.pressed ? Theme.text-on-accent : Theme.text-secondary;
+                                font-size: 11px;
                                 horizontal-alignment: center;
+                                vertical-alignment: center;
                             }
-                            Text {
-                                text: root.mirror-status;
-                                color: Theme.text-muted;
-                                font-size: Theme.font-xs;
-                                wrap: word-wrap;
-                                horizontal-alignment: center;
-                            }
-                        }
-
-                        screen-ta := TouchArea {
-                            enabled: root.mirror-active;
-                            mouse-cursor: pointer;
-                            pointer-event(ev) => {
-                                if (ev.kind == PointerEventKind.down) {
-                                    root.press-nx = self.mouse-x / max(1px, self.width);
-                                    root.press-ny = self.mouse-y / max(1px, self.height);
-                                } else if (ev.kind == PointerEventKind.up) {
-                                    let rx = self.mouse-x / max(1px, self.width);
-                                    let ry = self.mouse-y / max(1px, self.height);
-                                    let dx = abs(rx - root.press-nx);
-                                    let dy = abs(ry - root.press-ny);
-                                    if (dx + dy > 0.035) {
-                                        root.phone-swipe(root.press-nx, root.press-ny, rx, ry);
-                                    } else {
-                                        root.phone-tap(rx, ry);
+                            resize-ta := TouchArea {
+                                mouse-cursor: nwse-resize;
+                                pointer-event(ev) => {
+                                    if (ev.kind == PointerEventKind.down) {
+                                        root.drag-start-w = root.preview-width;
+                                        root.drag-start-h = root.preview-height;
+                                        root.drag-start-x = self.absolute-position.x + self.mouse-x;
+                                        root.drag-start-y = self.absolute-position.y + self.mouse-y;
+                                    } else if (ev.kind == PointerEventKind.move && self.pressed) {
+                                        let cur-x = self.absolute-position.x + self.mouse-x;
+                                        let cur-y = self.absolute-position.y + self.mouse-y;
+                                        root.preview-width = clamp(root.drag-start-w + (cur-x - root.drag-start-x), 200px, 560px);
+                                        root.preview-height = clamp(root.drag-start-h + (cur-y - root.drag-start-y), 360px, 860px);
                                     }
                                 }
-                            }
-                            scroll-event(ev) => {
-                                let sx = self.mouse-x / max(1px, self.width);
-                                let sy = self.mouse-y / max(1px, self.height);
-                                if (ev.delta-y > 0px) {
-                                    root.phone-swipe(sx, sy, sx, min(0.95, sy + 0.16));
-                                    return accept;
-                                } else if (ev.delta-y < 0px) {
-                                    root.phone-swipe(sx, sy, sx, max(0.05, sy - 0.16));
-                                    return accept;
-                                }
-                                return reject;
                             }
                         }
                     }

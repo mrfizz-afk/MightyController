@@ -5,7 +5,7 @@ import { OverviewView } from "views/overview.slint";
 import { RemoteView } from "views/remote.slint";
 import { FilesView } from "views/files.slint";
 import { CommandsView } from "views/commands.slint";
-import { PhoneMirrorView } from "views/phone_mirror.slint";
+import { PhoneMirrorView, InteractivePhoneSurface } from "views/phone_mirror.slint";
 import { SettingsView } from "views/settings.slint";
 
 export { Theme, TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem }
@@ -116,10 +116,14 @@ export component AppWindow inherits Window {
     in property <string> mirror-serial: "";
     in property <string> mirror-status: "No ADB phone detected";
     in property <image> mirror-frame;
+    in property <int> mirror-frame-w: 1080;
+    in property <int> mirror-frame-h: 2400;
     in property <int> mirror-fps: 0;
     in property <int> mirror-resolution: 720;
     in property <int> mirror-target-fps: 30;
+    in property <bool> mirror-fast-touch: false;
     in property <[string]> mirror-adb-devices: [];
+    in-out property <bool> mirror-fullscreen: false;
 
     // Theme & Settings state
     in-out property <string> theme-id: "graphite";
@@ -475,10 +479,14 @@ export component AppWindow inherits Window {
                 mirror-serial: root.mirror-serial;
                 mirror-status: root.mirror-status;
                 mirror-frame: root.mirror-frame;
+                mirror-frame-w: root.mirror-frame-w;
+                mirror-frame-h: root.mirror-frame-h;
                 mirror-fps: root.mirror-fps;
                 mirror-resolution: root.mirror-resolution;
                 mirror-target-fps: root.mirror-target-fps;
+                mirror-fast-touch: root.mirror-fast-touch;
                 mirror-adb-devices: root.mirror-adb-devices;
+                mirror-fullscreen <=> root.mirror-fullscreen;
                 toggle-mirror => { root.toggle-mirror(); }
                 refresh-adb => { root.refresh-adb(); }
                 select-adb-device(ser) => { root.select-adb-device(ser); }
@@ -512,6 +520,136 @@ export component AppWindow inherits Window {
                 set-sync-theme(s) => { root.set-sync-theme(s); }
                 permissions-changed => { root.permissions-changed(); }
                 open-download-folder => { root.open-download-folder(); }
+            }
+        }
+    }
+
+    // Display-Only Fullscreen Phone Mirror Overlay
+    if root.mirror-fullscreen : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000;
+
+        fs-focus := FocusScope {
+            width: 100%;
+            height: 100%;
+            init => { self.focus(); }
+            key-pressed(ev) => {
+                if (ev.text == Key.Escape) {
+                    root.mirror-fullscreen = false;
+                    return accept;
+                } else if (ev.text == Key.Return) {
+                    root.phone-key(66);
+                    return accept;
+                } else if (ev.text == Key.Backspace) {
+                    root.phone-key(67);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        InteractivePhoneSurface {
+            width: 100%;
+            height: 100%;
+            mirror-active: root.mirror-active;
+            mirror-status: root.mirror-status;
+            mirror-frame: root.mirror-frame;
+            frame-w: root.mirror-frame-w;
+            frame-h: root.mirror-frame-h;
+            fullscreen-mode: true;
+            phone-tap(nx, ny) => { root.phone-tap(nx, ny); }
+            phone-swipe(x1, y1, x2, y2) => { root.phone-swipe(x1, y1, x2, y2); }
+        }
+
+        // Floating top-right FPS + Exit Fullscreen pill
+        Rectangle {
+            x: parent.width - self.width - 16px;
+            y: 14px;
+            height: 32px;
+            width: fs-top-row.preferred-width + 20px;
+            border-radius: 16px;
+            background: #0B1016CC;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+
+            fs-top-row := HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: "\{root.mirror-fps} FPS · \{root.mirror-resolution}p";
+                    color: Theme.accent;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 1px;
+                    height: 16px;
+                    background: Theme.border-subtle;
+                }
+
+                exit-fs-ta := TouchArea {
+                    width: exit-lbl.preferred-width + 6px;
+                    mouse-cursor: pointer;
+                    clicked => { root.mirror-fullscreen = false; }
+                    exit-lbl := Text {
+                        text: "Exit (Esc)";
+                        color: exit-fs-ta.has-hover ? Theme.accent : Theme.text-primary;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Floating bottom-center nav pill
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 46px;
+            height: 32px;
+            width: fs-nav-row.preferred-width + 24px;
+            border-radius: 16px;
+            background: #0B1016AA;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            fs-nav-row := HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 14px;
+                alignment: center;
+
+                TouchArea {
+                    width: 36px;
+                    mouse-cursor: pointer;
+                    clicked => { root.phone-key(4); }
+                    Text { text: "Back"; color: Theme.text-primary; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                TouchArea {
+                    width: 36px;
+                    mouse-cursor: pointer;
+                    clicked => { root.phone-key(3); }
+                    Text { text: "Home"; color: Theme.text-primary; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                TouchArea {
+                    width: 48px;
+                    mouse-cursor: pointer;
+                    clicked => { root.phone-key(187); }
+                    Text { text: "Recents"; color: Theme.text-primary; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                TouchArea {
+                    width: 42px;
+                    mouse-cursor: pointer;
+                    clicked => { root.phone-rotate(); }
+                    Text { text: "Rotate"; color: Theme.accent; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                }
             }
         }
     }

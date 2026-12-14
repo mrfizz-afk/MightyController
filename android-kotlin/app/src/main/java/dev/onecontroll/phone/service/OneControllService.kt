@@ -79,6 +79,8 @@ object OneControllSession {
     @Volatile
     internal var pendingPreviewProvider: Preview.SurfaceProvider? = null
 
+    fun clientOrNull(): OneControllClient? = _client
+
     fun client(context: Context): OneControllClient {
         val appCtx = context.applicationContext
         return _client ?: synchronized(this) {

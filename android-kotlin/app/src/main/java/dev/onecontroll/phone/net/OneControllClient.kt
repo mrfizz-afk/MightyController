@@ -559,6 +559,7 @@ class OneControllClient(private val context: Context) {
                             _pcName.value = json.optString("pc_name", fallbackName)
                             _streaming.value = json.optBoolean("screen_share_active", false)
                             _monitorCount.value = json.optInt("monitor_count", 1).coerceAtLeast(1)
+                            sendPhoneMirrorCaps(dev.onecontroll.phone.service.OneControllAccessibilityService.instance != null)
                         }
                         "commands" -> {
                             val arr = json.optJSONArray("commands") ?: JSONArray()
@@ -602,6 +603,25 @@ class OneControllClient(private val context: Context) {
                                     fps = json.optInt("fps", 30),
                                 )
                             )
+                        }
+                        "phone_input" -> {
+                            val svc = dev.onecontroll.phone.service.OneControllAccessibilityService.instance
+                            if (svc != null) {
+                                when (json.optString("kind")) {
+                                    "tap" -> svc.tapNormalized(
+                                        json.optDouble("nx", 0.5).toFloat(),
+                                        json.optDouble("ny", 0.5).toFloat()
+                                    )
+                                    "swipe" -> svc.swipeNormalized(
+                                        json.optDouble("nx", 0.5).toFloat(),
+                                        json.optDouble("ny", 0.5).toFloat(),
+                                        json.optDouble("nx2", 0.5).toFloat(),
+                                        json.optDouble("ny2", 0.5).toFloat(),
+                                        json.optLong("duration_ms", 160L)
+                                    )
+                                    "key" -> svc.performKey(json.optInt("keycode", 0))
+                                }
+                            }
                         }
                         "windows" -> {
                             val arr = json.optJSONArray("windows") ?: JSONArray()
@@ -1065,6 +1085,10 @@ class OneControllClient(private val context: Context) {
         framed[0] = prefix
         System.arraycopy(payload, 0, framed, 1, length)
         return socket.send(framed.toByteString(0, framed.size))
+    }
+
+    fun sendPhoneMirrorCaps(fastTouch: Boolean) {
+        sendJson(JSONObject().put("type", "phone_mirror_caps").put("fast_touch", fastTouch))
     }
 
     // Input helpers

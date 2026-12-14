@@ -264,8 +264,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ui.set_mirror_serial(SharedString::from(m.serial.lock().unwrap().as_str()));
                 ui.set_mirror_status(SharedString::from(m.status.lock().unwrap().as_str()));
                 ui.set_mirror_fps(m.fps.load(Ordering::Relaxed) as i32);
+                ui.set_mirror_frame_w(m.device_width.load(Ordering::Relaxed) as i32);
+                ui.set_mirror_frame_h(m.device_height.load(Ordering::Relaxed) as i32);
                 ui.set_mirror_resolution(m.target_resolution.load(Ordering::Relaxed) as i32);
                 ui.set_mirror_target_fps(m.target_fps.load(Ordering::Relaxed) as i32);
+                ui.set_mirror_fast_touch(m.fast_touch.load(Ordering::Relaxed));
                 let devs: Vec<SharedString> = m
                     .adb_devices
                     .lock()
@@ -835,20 +838,62 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     {
         let m = mirror.clone();
+        let st = state.clone();
         ui.on_phone_tap(move |nx, ny| {
-            m.tap_normalized(nx, ny);
+            if m.fast_touch.load(Ordering::Relaxed) {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::PhoneInput {
+                    kind: "tap".into(),
+                    nx,
+                    ny,
+                    nx2: 0.0,
+                    ny2: 0.0,
+                    duration_ms: 0,
+                    keycode: 0,
+                    text: String::new(),
+                });
+            } else {
+                m.tap_normalized(nx, ny);
+            }
         });
     }
     {
         let m = mirror.clone();
+        let st = state.clone();
         ui.on_phone_swipe(move |x1, y1, x2, y2| {
-            m.swipe_normalized(x1, y1, x2, y2, 220);
+            if m.fast_touch.load(Ordering::Relaxed) {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::PhoneInput {
+                    kind: "swipe".into(),
+                    nx: x1,
+                    ny: y1,
+                    nx2: x2,
+                    ny2: y2,
+                    duration_ms: 160,
+                    keycode: 0,
+                    text: String::new(),
+                });
+            } else {
+                m.swipe_normalized(x1, y1, x2, y2, 180);
+            }
         });
     }
     {
         let m = mirror.clone();
+        let st = state.clone();
         ui.on_phone_key(move |code| {
-            m.send_keyevent(code);
+            if m.fast_touch.load(Ordering::Relaxed) && matches!(code, 3 | 4 | 26 | 187) {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::PhoneInput {
+                    kind: "key".into(),
+                    nx: 0.0,
+                    ny: 0.0,
+                    nx2: 0.0,
+                    ny2: 0.0,
+                    duration_ms: 0,
+                    keycode: code,
+                    text: String::new(),
+                });
+            } else {
+                m.send_keyevent(code);
+            }
         });
     }
     {

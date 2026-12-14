@@ -1610,6 +1610,14 @@ fn handle_client_message(
             (state.ui_notify)();
             None
         }
+        ClientMessage::PhoneMirrorCaps { fast_touch } => {
+            state
+                .phone_mirror
+                .fast_touch
+                .store(fast_touch, Ordering::Relaxed);
+            (state.ui_notify)();
+            None
+        }
     }
 }
 

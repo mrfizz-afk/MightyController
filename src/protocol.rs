@@ -141,6 +141,9 @@ pub enum ClientMessage {
         accent_id: String,
         is_light: bool,
     },
+    PhoneMirrorCaps {
+        fast_touch: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +216,24 @@ pub enum ServerMessage {
         max_height: u32,
         #[serde(default = "default_mirror_fps")]
         fps: u32,
+    },
+    PhoneInput {
+        /// "tap" | "swipe" | "key" | "text"
+        kind: String,
+        #[serde(default)]
+        nx: f32,
+        #[serde(default)]
+        ny: f32,
+        #[serde(default)]
+        nx2: f32,
+        #[serde(default)]
+        ny2: f32,
+        #[serde(default)]
+        duration_ms: u32,
+        #[serde(default)]
+        keycode: i32,
+        #[serde(default)]
+        text: String,
     },
     Error { message: String },
 }

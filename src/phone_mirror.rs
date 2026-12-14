@@ -1,6 +1,7 @@
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,9 +15,13 @@ pub struct PhoneMirrorController {
     pub status: Arc<Mutex<String>>,
     pub device_width: Arc<AtomicU32>,
     pub device_height: Arc<AtomicU32>,
+    pub physical_width: Arc<AtomicU32>,
+    pub physical_height: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
     pub target_resolution: Arc<AtomicU32>,
     pub target_fps: Arc<AtomicU32>,
+    pub fast_touch: Arc<AtomicBool>,
+    adb_shell_tx: Mutex<Option<(String, std::sync::mpsc::SyncSender<String>)>>,
     ws_last_frame_ms: Arc<std::sync::atomic::AtomicU64>,
     ws_suppressed_until_ms: Arc<std::sync::atomic::AtomicU64>,
     ws_frame_tx: tokio::sync::watch::Sender<Arc<Vec<u8>>>,
@@ -42,9 +47,12 @@ impl PhoneMirrorController {
         let active = Arc::new(AtomicBool::new(false));
         let dev_w = Arc::new(AtomicU32::new(1080));
         let dev_h = Arc::new(AtomicU32::new(2400));
+        let phys_w = Arc::new(AtomicU32::new(1080));
+        let phys_h = Arc::new(AtomicU32::new(2400));
         let fps = Arc::new(AtomicU32::new(0));
         let target_resolution = Arc::new(AtomicU32::new(720));
         let target_fps = Arc::new(AtomicU32::new(30));
+        let fast_touch = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(initial_status));
 
         Self::spawn_ws_decoder(
@@ -58,22 +66,64 @@ impl PhoneMirrorController {
             ui_notify.clone(),
         );
 
-        Self {
+        let ctrl = Self {
             active,
             serial: Arc::new(Mutex::new(initial_serial)),
             adb_devices: Arc::new(Mutex::new(devices)),
             status,
             device_width: dev_w,
             device_height: dev_h,
+            physical_width: phys_w,
+            physical_height: phys_h,
             fps,
             target_resolution,
             target_fps,
+            fast_touch,
+            adb_shell_tx: Mutex::new(None),
             ws_last_frame_ms,
             ws_suppressed_until_ms,
             ws_frame_tx,
             frame_notify,
             ui_notify,
+        };
+        ctrl.refresh_physical_size_async();
+        ctrl
+    }
+
+    pub fn refresh_physical_size_async(&self) {
+        let ser = self.serial.lock().unwrap().clone();
+        if ser.is_empty() {
+            return;
         }
+        let Some(adb) = find_adb_exe() else { return };
+        let pw = self.physical_width.clone();
+        let ph = self.physical_height.clone();
+        std::thread::spawn(move || {
+            if let Ok(out) = Command::new(adb)
+                .args(["-s", &ser, "shell", "wm", "size"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                // Prefer "Override size:" if present, else "Physical size:"
+                let mut best: Option<(u32, u32)> = None;
+                for line in txt.lines() {
+                    if let Some((_, dims)) = line.split_once(':') {
+                        if let Some((ws, hs)) = dims.trim().split_once('x') {
+                            if let (Ok(w), Ok(h)) = (ws.trim().parse::<u32>(), hs.trim().parse::<u32>()) {
+                                if w > 0 && h > 0 {
+                                    best = Some((w, h));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((w, h)) = best {
+                    pw.store(w, Ordering::Relaxed);
+                    ph.store(h, Ordering::Relaxed);
+                }
+            }
+        });
     }
 
     /// Non-blocking ingest of 30fps phone screen JPEG frames over WebSocket (`BIN_PHONE_SCREEN_JPEG = 0x04`).
@@ -180,6 +230,8 @@ impl PhoneMirrorController {
         }
         let was_active = self.active.load(Ordering::Relaxed);
         *self.serial.lock().unwrap() = clean.clone();
+        *self.adb_shell_tx.lock().unwrap() = None;
+        self.refresh_physical_size_async();
         *self.status.lock().unwrap() = format!("Selected ADB device: {}", clean);
         (self.ui_notify)();
         if was_active {
@@ -436,18 +488,51 @@ impl PhoneMirrorController {
         if ser.is_empty() {
             return;
         }
-        let Some(adb) = find_adb_exe() else { return };
-        std::thread::spawn(move || {
-            let mut cmd = Command::new(adb);
-            cmd.args(["-s", &ser, "shell"]);
-            cmd.args(&args);
-            let _ = cmd.creation_flags(CREATE_NO_WINDOW).status();
-        });
+        let line = args.join(" ");
+        let mut guard = self.adb_shell_tx.lock().unwrap();
+        let needs_spawn = match guard.as_ref() {
+            Some((s, _)) => s != &ser,
+            None => true,
+        };
+        if needs_spawn {
+            if let Some(adb) = find_adb_exe() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<String>(32);
+                let ser_worker = ser.clone();
+                std::thread::spawn(move || {
+                    let mut child = match Command::new(&adb)
+                        .args(["-s", &ser_worker, "shell"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    if let Some(mut stdin) = child.stdin.take() {
+                        while let Ok(cmd_line) = rx.recv() {
+                            if writeln!(stdin, "{}", cmd_line).is_err() || stdin.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                });
+                *guard = Some((ser, tx));
+            }
+        }
+        if let Some((_, tx)) = guard.as_ref() {
+            if tx.try_send(line.clone()).is_err() {
+                // Channel closed or broken pipe; drop so next call respawns cleanly
+                *guard = None;
+            }
+        }
     }
 
     pub fn tap_normalized(&self, nx: f32, ny: f32) {
-        let w = self.device_width.load(Ordering::Relaxed).max(1) as f32;
-        let h = self.device_height.load(Ordering::Relaxed).max(1) as f32;
+        let w = self.physical_width.load(Ordering::Relaxed).max(1) as f32;
+        let h = self.physical_height.load(Ordering::Relaxed).max(1) as f32;
         let x = (nx.clamp(0.0, 1.0) * w).round() as u32;
         let y = (ny.clamp(0.0, 1.0) * h).round() as u32;
         self.run_adb_shell_async(vec![
@@ -459,13 +544,13 @@ impl PhoneMirrorController {
     }
 
     pub fn swipe_normalized(&self, x1: f32, y1: f32, x2: f32, y2: f32, duration_ms: u32) {
-        let w = self.device_width.load(Ordering::Relaxed).max(1) as f32;
-        let h = self.device_height.load(Ordering::Relaxed).max(1) as f32;
+        let w = self.physical_width.load(Ordering::Relaxed).max(1) as f32;
+        let h = self.physical_height.load(Ordering::Relaxed).max(1) as f32;
         let px1 = (x1.clamp(0.0, 1.0) * w).round() as u32;
         let py1 = (y1.clamp(0.0, 1.0) * h).round() as u32;
         let px2 = (x2.clamp(0.0, 1.0) * w).round() as u32;
         let py2 = (y2.clamp(0.0, 1.0) * h).round() as u32;
-        let dur = duration_ms.clamp(80, 1200);
+        let dur = duration_ms.clamp(60, 1200);
         self.run_adb_shell_async(vec![
             "input".into(),
             "swipe".into(),

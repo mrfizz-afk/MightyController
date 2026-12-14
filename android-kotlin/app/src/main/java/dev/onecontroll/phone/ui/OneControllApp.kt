@@ -568,6 +568,8 @@ fun ConnectScreen(client: OneControllClient) {
                 }
             }
 
+            val fastTouchEnabled by dev.onecontroll.phone.service.OneControllAccessibilityService.enabled.collectAsState()
+
             TonalCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -583,7 +585,7 @@ fun ConnectScreen(client: OneControllClient) {
                         )
                         Text(
                             if (mirrorActive) "Streaming live @ $mirrorFps FPS (WebSocket)"
-                            else "Stream phone display at 30 FPS to PC Phone Mirror",
+                            else "Stream phone display at 15/30/60 FPS to PC",
                             fontSize = 12.sp,
                             color = if (mirrorActive) OneColors.Accent else OneColors.TextSecondary
                         )
@@ -609,6 +611,40 @@ fun ConnectScreen(client: OneControllClient) {
                         Text(
                             if (mirrorActive) "Stop Cast" else "Start Cast",
                             fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                HorizontalDivider(color = OneColors.BorderSubtle)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            "Fast Touch (<5ms PC Input)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = OneColors.TextPrimary
+                        )
+                        Text(
+                            if (fastTouchEnabled) "Active via Accessibility · instant tap & swipe"
+                            else "Enable OneControll Fast Touch in Accessibility for zero-lag clicks",
+                            fontSize = 11.5.sp,
+                            color = if (fastTouchEnabled) OneColors.Success else OneColors.TextMuted
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { dev.onecontroll.phone.service.OneControllAccessibilityService.openSettings(ctx) },
+                        modifier = Modifier.height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, if (fastTouchEnabled) OneColors.Success else OneColors.BorderStrong)
+                    ) {
+                        Text(
+                            if (fastTouchEnabled) "Enabled" else "Enable",
+                            fontSize = 11.5.sp,
+                            color = if (fastTouchEnabled) OneColors.Success else OneColors.TextPrimary
                         )
                     }
                 }
