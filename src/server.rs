@@ -1572,12 +1572,20 @@ fn handle_client_message(
             if let Some(ctrl) = input_ctrl.as_mut() {
                 let _ = ctrl.press_key(key);
             }
+            let stats_mon = state.stats.stats_tx.clone();
+            let force_m = state.stats.force_media_refresh.clone();
+            drop(stats_mon);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                force_m.store(true, Ordering::Relaxed);
+            });
             None
         }
         ClientMessage::SwitchAudioOutput => {
             let name = audio_vol::cycle_windows_audio_output()
                 .unwrap_or_else(|_| audio_vol::get_default_output_name());
             state.log_activity("Audio", format!("Switched playback output: {}", name));
+            state.stats.trigger_media_refresh();
             Some(ServerMessage::AudioOutputChanged { name })
         }
         ClientMessage::SyncTheme {

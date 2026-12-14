@@ -57,6 +57,7 @@ import dev.onecontroll.phone.net.WirelessAlertSettings
 import dev.onecontroll.phone.net.WirelessBattery
 import dev.onecontroll.phone.theme.OneColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -430,6 +431,7 @@ fun StatsScreen(
 
     if (fullscreen) {
         LandscapeDockView(
+            client = client,
             stats = stats,
             activeDisk = activeDisk,
             connected = connected,
@@ -2079,6 +2081,7 @@ private fun NowPlayingCard(
 
 @Composable
 private fun LandscapeDockView(
+    client: OneControllClient,
     stats: SystemStats,
     activeDisk: DiskStatItem?,
     connected: Boolean,
@@ -2092,6 +2095,37 @@ private fun LandscapeDockView(
     onSwitchAudioOutput: () -> Unit,
     onExitFullscreen: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val appPrefs = remember { context.getSharedPreferences("onecontroll_prefs", Context.MODE_PRIVATE) }
+    val commands by client.commands.collectAsState()
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+    val isCompactScroll by remember { derivedStateOf { scrollState.value > 24 } }
+
+    LaunchedEffect(connected) {
+        if (connected) client.requestCommands()
+    }
+
+    var macroIconSize by remember { mutableStateOf(appPrefs.getString("macro_icon_size", "medium") ?: "medium") }
+    var macroColumns by remember { mutableIntStateOf(appPrefs.getInt("macro_dock_columns", 4)) }
+    var macroConfirmDestructive by remember { mutableStateOf(appPrefs.getBoolean("macro_confirm_destructive", true)) }
+    var macroHiddenIds by remember { mutableStateOf(appPrefs.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()) }
+
+    DisposableEffect(appPrefs) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
+            macroIconSize = p.getString("macro_icon_size", "medium") ?: "medium"
+            macroColumns = p.getInt("macro_dock_columns", 4)
+            macroConfirmDestructive = p.getBoolean("macro_confirm_destructive", true)
+            macroHiddenIds = p.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()
+        }
+        appPrefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { appPrefs.unregisterOnSharedPreferenceChangeListener(l) }
+    }
+
+    val macroItems = remember(commands, macroHiddenIds, connected) {
+        buildMacroPadCatalog(client, commands).filter { it.id !in macroHiddenIds }
+    }
+
     val timeStr = remember(nowMs / 1000L) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
     }
@@ -2122,39 +2156,36 @@ private fun LandscapeDockView(
     }
 
     val visibleWireless = remember(stats.wirelessBatteries) {
-        stats.wirelessBatteries.filter { !it.hidden && it.connected }.take(4)
+        stats.wirelessBatteries.filter { !it.hidden && it.connected }
     }
 
     val dockBars = buildList {
         if (visibleMap["ai_credits"] == true) {
-            remoteAiTrackers.filter { it.error == null }.take(2).forEach { rt ->
+            remoteAiTrackers.filter { it.error == null }.forEach { rt ->
                 val pct = ((rt.remaining / rt.total) * 100f).coerceIn(0f, 100f)
                 add(Triple(rt.name, "${formatCompactNum(rt.remaining)}${if (rt.unit == "%") "%" else " ${rt.unit}"}", pct to remainingColorForPercent(pct, accent)))
             }
-            val slotsLeft = (2 - size).coerceAtLeast(0)
-            if (slotsLeft > 0) {
-                aiTrackers.take(slotsLeft).forEach { t ->
-                    val pct = ((t.remaining / t.total) * 100f).coerceIn(0f, 100f)
-                    add(Triple(t.name, "${formatCompactNum(t.remaining)} ${t.unit}", pct to remainingColorForPercent(pct, accent)))
-                }
+            aiTrackers.forEach { t ->
+                val pct = ((t.remaining / t.total) * 100f).coerceIn(0f, 100f)
+                add(Triple(t.name, "${formatCompactNum(t.remaining)} ${t.unit}", pct to remainingColorForPercent(pct, accent)))
             }
         }
         if (visibleMap["custom_progress"] == true) {
-            progressGoals.take((3 - size).coerceAtLeast(0)).forEach { g ->
+            progressGoals.forEach { g ->
                 val pct = ((g.current / g.target) * 100f).coerceIn(0f, 100f)
                 add(Triple(g.title, "${formatCompactNum(g.current)}/${formatCompactNum(g.target)}", pct to if (pct >= 100f) OneColors.Success else accent))
             }
         }
-    }.take(3)
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(OneColors.Canvas)
             .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Top Utility Bar: Status + Network + Temps + Quick Audio Switch + Exit
+        // Sticky Top Utility Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2171,7 +2202,7 @@ private fun LandscapeDockView(
                         .background(if (connected) OneColors.Success else OneColors.Warning)
                 )
                 Text(
-                    text = if (connected) "LIVE · $uptimeStr" else "OFFLINE",
+                    text = if (isCompactScroll && visibleMap["clock"] == true) "$timeStr · $uptimeStr" else if (connected) "LIVE · $uptimeStr" else "OFFLINE",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
@@ -2243,6 +2274,24 @@ private fun LandscapeDockView(
                         }
                     }
                 }
+                Surface(
+                    onClick = {
+                        scope.launch {
+                            scrollState.animateScrollTo(if (isCompactScroll) 0 else scrollState.maxValue)
+                        }
+                    },
+                    shape = CircleShape,
+                    color = accent.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.4f))
+                ) {
+                    Text(
+                        text = if (isCompactScroll) "↑ Stats" else "Macros ↓",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accent,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             FilledTonalButton(
@@ -2261,201 +2310,192 @@ private fun LandscapeDockView(
             }
         }
 
-        // Main Asymmetric Split Dashboard: Left Companion Rail (Clock + Now Playing + Wireless) | Right Telemetry Canvas
-        Row(
+        // Scrollable Dock Body: Expanded Stats at top -> Compact Stats on scroll + Macro Pad Dock below
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .weight(1f)
+                .verticalScroll(scrollState),
+            verticalArrangement = Arrangement.spacedBy(if (isCompactScroll) 8.dp else 10.dp)
         ) {
-            // LEFT RAIL (32% width)
-            Column(
-                modifier = Modifier
-                    .weight(0.33f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                // Hero Clock Card
-                if (visibleMap["clock"] == true) {
+            // Section 1: Clock + Now Playing
+            if (visibleMap["clock"] == true || visibleMap["now_playing"] != false) {
+                val np = stats.nowPlaying
+                if (isCompactScroll) {
+                    // Compact single-line Clock + Now Playing strip
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(11.dp),
                         color = OneColors.Surface,
                         border = BorderStroke(1.dp, OneColors.BorderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(verticalAlignment = Alignment.Bottom) {
+                            if (visibleMap["clock"] == true) {
                                 Text(
-                                    text = timeStr,
-                                    fontSize = 34.sp,
+                                    text = "$timeStr$secStr",
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
-                                    color = OneColors.TextPrimary,
-                                    lineHeight = 36.sp
-                                )
-                                Text(
-                                    text = secStr,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = accent,
-                                    modifier = Modifier.padding(bottom = 3.dp, start = 2.dp)
+                                    color = OneColors.TextPrimary
                                 )
                             }
-                            Text(
-                                text = dateStr,
-                                fontSize = 12.sp,
-                                color = OneColors.TextSecondary
-                            )
-                        }
-                    }
-                }
-
-                // Now Playing Mini-Deck
-                if (visibleMap["now_playing"] != false) {
-                    val np = stats.nowPlaying
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = OneColors.Surface,
-                        border = BorderStroke(1.dp, if (np != null) accent.copy(alpha = 0.35f) else OneColors.BorderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
+                            if (visibleMap["now_playing"] != false) {
                                 Icon(Icons.Outlined.MusicNote, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
                                 Text(
-                                    text = np?.appName?.ifBlank { "Now Playing" } ?: "Media",
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = accent,
-                                    maxLines = 1
-                                )
-                            }
-                            Text(
-                                text = np?.title ?: "Nothing playing",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (np != null) OneColors.TextPrimary else OneColors.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (np != null && np.artist.isNotBlank()) {
-                                Text(
-                                    text = np.artist,
-                                    fontSize = 11.sp,
-                                    color = OneColors.TextSecondary,
+                                    text = np?.let { "${it.title}${if (it.artist.isNotBlank()) " — ${it.artist}" else ""}" } ?: "Nothing playing",
+                                    fontSize = 12.sp,
+                                    color = if (np != null) OneColors.TextPrimary else OneColors.TextMuted,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
-                            }
-                            if (connected) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    IconButton(onClick = { onMediaAction("prev") }, modifier = Modifier.size(30.dp)) {
-                                        Icon(Icons.Outlined.SkipPrevious, contentDescription = "Prev", tint = OneColors.TextSecondary, modifier = Modifier.size(17.dp))
+                                if (connected) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { onMediaAction("prev") }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Outlined.SkipPrevious, contentDescription = "Prev", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = { onMediaAction("play_pause") }, modifier = Modifier.size(28.dp)) {
+                                            Icon(if (np?.isPlaying == true) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, contentDescription = "Play/Pause", tint = accent, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { onMediaAction("next") }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                        }
                                     }
-                                    FilledTonalIconButton(
-                                        onClick = { onMediaAction("play_pause") },
-                                        modifier = Modifier.size(32.dp),
-                                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                            containerColor = accent.copy(alpha = 0.18f),
-                                            contentColor = accent
-                                        )
-                                    ) {
-                                        Icon(
-                                            if (np?.isPlaying == true) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                                            contentDescription = "Play/Pause",
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                    }
-                                    IconButton(onClick = { onMediaAction("next") }, modifier = Modifier.size(30.dp)) {
-                                        Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextSecondary, modifier = Modifier.size(17.dp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Wireless Devices Compact List
-                if (visibleMap["wireless_charges"] == true && visibleWireless.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = OneColors.Surface,
-                        border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            visibleWireless.forEach { dev ->
-                                val dColor = resolveDeviceColor(dev, true, accent)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        modifier = Modifier.weight(1f),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(wirelessDeviceIcon(dev.kind), contentDescription = null, tint = dColor, modifier = Modifier.size(14.dp))
-                                        Text(
-                                            text = dev.name,
-                                            fontSize = 11.5.sp,
-                                            color = OneColors.TextPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        text = "${dev.percent}%",
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = dColor
-                                    )
                                 }
                             }
                         }
                     }
                 } else {
-                    Spacer(Modifier.weight(1f))
+                    // Expanded Hero Clock + Now Playing Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (visibleMap["clock"] == true) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = OneColors.Surface,
+                                border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                                modifier = Modifier.weight(0.42f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        Text(
+                                            text = timeStr,
+                                            fontSize = 32.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = OneColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = secStr,
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = accent,
+                                            modifier = Modifier.padding(bottom = 3.dp, start = 2.dp)
+                                        )
+                                    }
+                                    Text(dateStr, fontSize = 12.sp, color = OneColors.TextSecondary)
+                                }
+                            }
+                        }
+
+                        if (visibleMap["now_playing"] != false) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = OneColors.Surface,
+                                border = BorderStroke(1.dp, if (np != null) accent.copy(alpha = 0.35f) else OneColors.BorderSubtle),
+                                modifier = Modifier.weight(0.58f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(accent.copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Outlined.MusicNote, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = np?.title ?: "Nothing playing",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (np != null) OneColors.TextPrimary else OneColors.TextMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = np?.artist?.ifBlank { np.appName } ?: "PC Media",
+                                            fontSize = 11.sp,
+                                            color = OneColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (connected) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(onClick = { onMediaAction("prev") }, modifier = Modifier.size(30.dp)) {
+                                                Icon(Icons.Outlined.SkipPrevious, contentDescription = "Prev", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                            FilledTonalIconButton(
+                                                onClick = { onMediaAction("play_pause") },
+                                                modifier = Modifier.size(32.dp),
+                                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                                    containerColor = accent.copy(alpha = 0.18f),
+                                                    contentColor = accent
+                                                )
+                                            ) {
+                                                Icon(if (np?.isPlaying == true) Icons.Outlined.Pause else Icons.Outlined.PlayArrow, contentDescription = "Play/Pause", modifier = Modifier.size(18.dp))
+                                            }
+                                            IconButton(onClick = { onMediaAction("next") }, modifier = Modifier.size(30.dp)) {
+                                                Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            // RIGHT MAIN CANVAS (67% width): Adaptive Vitals Rings + AI/Progress Bottom Strip
-            Column(
-                modifier = Modifier
-                    .weight(0.67f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (allPies.isNotEmpty()) {
+            // Section 2: Hardware Vitals (Expanded Rings -> Compact Horizontal Bars when scrolled)
+            if (allPies.isNotEmpty()) {
+                if (isCompactScroll) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        allPies.forEach { item ->
+                            HardwareBarTile(
+                                metric = item,
+                                accent = accent,
+                                compact = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                } else {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            .height(152.dp)
                     ) {
                         allPies.forEach { item ->
                             DockAdaptiveRingTile(
@@ -2468,13 +2508,45 @@ private fun LandscapeDockView(
                         }
                     }
                 }
+            }
 
-                if (dockBars.isNotEmpty()) {
+            // Section 3: Wireless Devices Strip
+            if (visibleMap["wireless_charges"] == true && visibleWireless.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    visibleWireless.forEach { dev ->
+                        val dColor = resolveDeviceColor(dev, true, accent)
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = OneColors.Surface,
+                            border = BorderStroke(1.dp, dColor.copy(alpha = 0.35f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = if (isCompactScroll) 8.dp else 11.dp, vertical = if (isCompactScroll) 5.dp else 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(wirelessDeviceIcon(dev.kind), contentDescription = null, tint = dColor, modifier = Modifier.size(14.dp))
+                                Text(dev.name, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1)
+                                Text("${dev.percent}%", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, color = dColor)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 4: AI Credits & Progress Trackers (clean 2-column grid so all enabled trackers fit cleanly)
+            if (dockBars.isNotEmpty()) {
+                dockBars.chunked(2).forEach { pair ->
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        dockBars.forEach { (label, valText, pctPair) ->
+                        pair.forEach { (label, valText, pctPair) ->
                             val (pct, color) = pctPair
                             Column(
                                 modifier = Modifier
@@ -2482,8 +2554,8 @@ private fun LandscapeDockView(
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(OneColors.Surface)
                                     .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    .padding(horizontal = 11.dp, vertical = if (isCompactScroll) 6.dp else 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2511,7 +2583,7 @@ private fun LandscapeDockView(
                                     progress = { (pct / 100f).coerceIn(0f, 1f) },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(5.dp)
+                                        .height(if (isCompactScroll) 4.dp else 5.dp)
                                         .clip(CircleShape),
                                     color = color,
                                     trackColor = OneColors.Canvas,
@@ -2521,8 +2593,39 @@ private fun LandscapeDockView(
                                 )
                             }
                         }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
+            }
+
+            // Section 5: Macro Pad Dock (scrollable right below stats!)
+            if (macroItems.isNotEmpty()) {
+                HorizontalDivider(color = OneColors.BorderSubtle, modifier = Modifier.padding(top = 4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Macro Pad",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextPrimary
+                    )
+                    Text(
+                        "${macroItems.size} actions",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = OneColors.TextMuted
+                    )
+                }
+                MacroPadDockGrid(
+                    items = macroItems,
+                    connected = connected,
+                    columns = macroColumns,
+                    iconSizePref = macroIconSize,
+                    confirmDestructive = macroConfirmDestructive,
+                )
             }
         }
     }

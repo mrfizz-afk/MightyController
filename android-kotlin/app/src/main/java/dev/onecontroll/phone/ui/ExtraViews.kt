@@ -1,15 +1,22 @@
 package dev.onecontroll.phone.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,16 +37,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.net.RemoteCommand
 import dev.onecontroll.phone.theme.OneColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -1634,21 +1646,387 @@ fun ClipboardAndAlertsScreen(client: OneControllClient) {
     }
 }
 
+data class MacroPadItem(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val icon: ImageVector,
+    val destructive: Boolean = false,
+    val isCustomCommand: Boolean = false,
+    val commandId: String? = null,
+    val onRun: () -> Unit,
+)
+
+fun macroIconForCommand(name: String, desc: String = ""): ImageVector {
+    val l = "$name $desc".lowercase()
+    return when {
+        l.contains("lock") -> Icons.Outlined.Lock
+        l.contains("sleep") || l.contains("suspend") -> Icons.Outlined.Bedtime
+        l.contains("restart") || l.contains("reboot") -> Icons.Outlined.RestartAlt
+        l.contains("shut") || l.contains("power") -> Icons.Outlined.PowerSettingsNew
+        l.contains("cancel") || l.contains("abort") -> Icons.Outlined.Cancel
+        l.contains("chrome") || l.contains("browser") || l.contains("web") -> Icons.Outlined.Language
+        l.contains("task") -> Icons.Outlined.Memory
+        l.contains("steam") || l.contains("game") -> Icons.Outlined.SportsEsports
+        l.contains("music") || l.contains("spotify") -> Icons.Outlined.MusicNote
+        l.contains("discord") || l.contains("chat") -> Icons.Outlined.Forum
+        l.contains("screen") || l.contains("shot") -> Icons.Outlined.ScreenshotMonitor
+        l.contains("terminal") || l.contains("cmd") || l.contains("powershell") -> Icons.Outlined.Terminal
+        l.contains("folder") || l.contains("explorer") -> Icons.Outlined.Folder
+        else -> Icons.Outlined.Bolt
+    }
+}
+
+fun buildMacroPadCatalog(
+    client: OneControllClient,
+    commands: List<RemoteCommand>,
+): List<MacroPadItem> {
+    val builtins = listOf(
+        MacroPadItem("macro:play_pause", "Play / Pause", "Toggle PC media", Icons.Outlined.PlayArrow) {
+            client.mediaControl("play_pause")
+        },
+        MacroPadItem("macro:next", "Next Track", "Skip forward", Icons.Outlined.SkipNext) {
+            client.mediaControl("next")
+        },
+        MacroPadItem("macro:prev", "Prev Track", "Previous media", Icons.Outlined.SkipPrevious) {
+            client.mediaControl("prev")
+        },
+        MacroPadItem("macro:mute", "Mute Audio", "Toggle master mute", Icons.AutoMirrored.Outlined.VolumeOff) {
+            client.pressKey("volume_mute")
+        },
+        MacroPadItem("macro:vol_down", "Vol -", "Lower PC volume", Icons.AutoMirrored.Outlined.VolumeUp) {
+            client.pressKey("volume_down")
+        },
+        MacroPadItem("macro:vol_up", "Vol +", "Raise PC volume", Icons.AutoMirrored.Outlined.VolumeUp) {
+            client.pressKey("volume_up")
+        },
+        MacroPadItem("macro:switch_output", "Switch Output", "Cycle speakers/headset", Icons.Outlined.Headphones) {
+            client.switchAudioOutput()
+        },
+        MacroPadItem("macro:task_view", "Task View", "Win + Tab switcher", Icons.Outlined.ViewCarousel) {
+            client.pressKey("win_tab")
+        },
+        MacroPadItem("macro:screenshot", "Screenshot", "Capture PC screen", Icons.Outlined.ScreenshotMonitor) {
+            client.pressKey("print_screen")
+        },
+    )
+
+    val cmdItems = commands.map { cmd ->
+        MacroPadItem(
+            id = "cmd:${cmd.id}",
+            label = cmd.name,
+            subtitle = cmd.description.ifBlank { if (cmd.builtin) "PC Command" else "Custom Command" },
+            icon = macroIconForCommand(cmd.name, cmd.description),
+            destructive = cmd.destructive,
+            isCustomCommand = !cmd.builtin,
+            commandId = cmd.id,
+            onRun = { client.runCommand(cmd.id) },
+        )
+    }
+
+    return builtins + cmdItems
+}
+
+fun isMacroVisible(prefs: android.content.SharedPreferences, id: String): Boolean {
+    val hiddenSet = prefs.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()
+    return id !in hiddenSet
+}
+
 @Composable
-fun MacroPadScreen(client: OneControllClient) {
+fun MacroPadDockGrid(
+    items: List<MacroPadItem>,
+    connected: Boolean,
+    columns: Int,
+    iconSizePref: String,
+    confirmDestructive: Boolean,
+    onDeleteCustom: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    var pendingConfirm by remember { mutableStateOf<MacroPadItem?>(null) }
+
+    val tileHeight = when (iconSizePref) {
+        "compact" -> 66.dp
+        "large" -> 104.dp
+        else -> 82.dp
+    }
+    val iconBoxSize = when (iconSizePref) {
+        "compact" -> 26.dp
+        "large" -> 44.dp
+        else -> 34.dp
+    }
+    val iconSize = when (iconSizePref) {
+        "compact" -> 15.dp
+        "large" -> 24.dp
+        else -> 19.dp
+    }
+    val labelSize = when (iconSizePref) {
+        "compact" -> 11.5.sp
+        "large" -> 13.5.sp
+        else -> 12.5.sp
+    }
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        pendingConfirm?.let { item ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = OneColors.DangerBg,
+                border = BorderStroke(1.dp, OneColors.DangerBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Run '${item.label}' on PC?",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { pendingConfirm = null }) { Text("Cancel", fontSize = 12.sp) }
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                item.onRun()
+                                pendingConfirm = null
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = OneColors.Danger, contentColor = Color.White),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) { Text("Confirm", fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+
+        items.chunked(columns.coerceIn(2, 6)).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowItems.forEach { item ->
+                    val borderColor = if (item.destructive) OneColors.DangerBorder else OneColors.BorderSubtle
+                    val iconTint = if (item.destructive) OneColors.Danger else OneColors.Accent
+                    val iconBg = if (item.destructive) OneColors.DangerBg else OneColors.AccentContainer
+                    Surface(
+                        onClick = {
+                            if (!connected) return@Surface
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (item.destructive && confirmDestructive) {
+                                pendingConfirm = item
+                            } else {
+                                item.onRun()
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, borderColor),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(tileHeight)
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.SpaceBetween,
+                                horizontalAlignment = if (columns >= 3) Alignment.CenterHorizontally else Alignment.Start
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(iconBoxSize)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(iconBg),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(item.icon, contentDescription = item.label, tint = iconTint, modifier = Modifier.size(iconSize))
+                                }
+                                Text(
+                                    text = item.label,
+                                    fontSize = labelSize,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = OneColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (item.isCustomCommand && item.commandId != null && onDeleteCustom != null) {
+                                IconButton(
+                                    onClick = { onDeleteCustom(item.commandId) },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(24.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Delete command", tint = OneColors.TextMuted, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                repeat(columns.coerceIn(2, 6) - rowItems.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MacroPadScreen(
+    client: OneControllClient,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: (Boolean) -> Unit = {},
+) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("onecontroll_prefs", Context.MODE_PRIVATE) }
     val connected by client.connected.collectAsState()
     val commands by client.commands.collectAsState()
+    val audioOutputName by client.audioOutputName.collectAsState()
 
-    val quickMacros = listOf(
-        Triple("Play / Pause", Icons.Outlined.PlayArrow) { client.mediaControl("play_pause") },
-        Triple("Next Track", Icons.Outlined.SkipNext) { client.mediaControl("next") },
-        Triple("Prev Track", Icons.Outlined.SkipPrevious) { client.mediaControl("prev") },
-        Triple("Mute Audio", Icons.AutoMirrored.Outlined.VolumeOff) { client.pressKey("volume_mute") },
-        Triple("Switch Output", Icons.Outlined.Headphones) { client.switchAudioOutput() },
-        Triple("Task View", Icons.Outlined.ViewCarousel) { client.pressKey("win_tab") },
-        Triple("Screenshot", Icons.Outlined.ScreenshotMonitor) { client.pressKey("print_screen") },
-        Triple("Lock PC", Icons.Outlined.Lock) { client.runCommand("builtin-lock") },
-    )
+    var iconSizePref by remember { mutableStateOf(prefs.getString("macro_icon_size", "medium") ?: "medium") }
+    var dockColumns by remember { mutableIntStateOf(prefs.getInt("macro_dock_columns", 4)) }
+    var confirmDestructive by remember { mutableStateOf(prefs.getBoolean("macro_confirm_destructive", true)) }
+    var hiddenIds by remember { mutableStateOf(prefs.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()) }
+
+    DisposableEffect(prefs) {
+        val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
+            iconSizePref = p.getString("macro_icon_size", "medium") ?: "medium"
+            dockColumns = p.getInt("macro_dock_columns", 4)
+            confirmDestructive = p.getBoolean("macro_confirm_destructive", true)
+            hiddenIds = p.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()
+        }
+        prefs.registerOnSharedPreferenceChangeListener(l)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(l) }
+    }
+
+    LaunchedEffect(connected) {
+        if (connected) client.requestCommands()
+    }
+
+    val allItems = remember(commands, connected) { buildMacroPadCatalog(client, commands) }
+    val visibleItems = remember(allItems, hiddenIds) { allItems.filter { it.id !in hiddenIds } }
+
+    BackHandler(enabled = fullscreen) {
+        onToggleFullscreen(false)
+    }
+
+    DisposableEffect(fullscreen) {
+        val activity = context as? Activity
+        if (fullscreen && activity != null) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (fullscreen && activity != null) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    if (fullscreen) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(OneColors.Canvas)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (connected) OneColors.Success else OneColors.Warning)
+                    )
+                    Text("Macro Pad Dock", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    Surface(
+                        shape = CircleShape,
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                    ) {
+                        Text(
+                            "${visibleItems.size} actions",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (connected) {
+                        Surface(
+                            onClick = { client.switchAudioOutput() },
+                            shape = CircleShape,
+                            color = OneColors.Surface,
+                            border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Outlined.Headphones, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(14.dp))
+                                Text(
+                                    audioOutputName.ifBlank { "Switch Output" }.take(20),
+                                    fontSize = 11.5.sp,
+                                    color = OneColors.TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = { onToggleFullscreen(false) },
+                        shape = CircleShape,
+                        modifier = Modifier.height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp)
+                    ) {
+                        Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Exit", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MacroPadDockGrid(
+                    items = visibleItems,
+                    connected = connected,
+                    columns = dockColumns,
+                    iconSizePref = iconSizePref,
+                    confirmDestructive = confirmDestructive,
+                )
+            }
+        }
+        return
+    }
+
+    var showAddForm by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newCmd by remember { mutableStateOf("") }
+    var newDesc by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -1657,76 +2035,106 @@ fun MacroPadScreen(client: OneControllClient) {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Column {
-            Text("Macro Pad", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
-            Text(
-                if (connected) "1-tap Stream Deck shortcuts & custom PC actions" else "Connect to PC to trigger macros",
-                fontSize = 12.sp,
-                color = OneColors.TextSecondary
-            )
-        }
-
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            quickMacros.chunked(2).forEach { pair ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    pair.forEach { (label, icon, action) ->
-                        Surface(
-                            onClick = { if (connected) action() },
-                            shape = RoundedCornerShape(14.dp),
-                            color = OneColors.Surface,
-                            border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                            modifier = Modifier.weight(1f).height(84.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.fillMaxSize().padding(12.dp),
-                                verticalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(OneColors.AccentContainer),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(icon, contentDescription = label, tint = OneColors.Accent, modifier = Modifier.size(18.dp))
-                                }
-                                Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Macro Pad", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Text(
+                    if (connected) "${visibleItems.size} macros & PC commands" else "Connect to PC to run macros",
+                    fontSize = 12.sp,
+                    color = OneColors.TextSecondary
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalIconButton(
+                    onClick = { if (connected) client.requestCommands() },
+                    enabled = connected,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = "Sync commands", tint = OneColors.Accent, modifier = Modifier.size(18.dp))
+                }
+                FilledTonalButton(
+                    onClick = { showAddForm = !showAddForm },
+                    enabled = connected,
+                    shape = CircleShape,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 11.dp)
+                ) {
+                    Icon(if (showAddForm) Icons.Outlined.Close else Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(if (showAddForm) "Close" else "New", fontSize = 12.sp)
+                }
+                Button(
+                    onClick = { onToggleFullscreen(true) },
+                    shape = CircleShape,
+                    modifier = Modifier.height(40.dp),
+                    contentPadding = PaddingValues(horizontal = 13.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                ) {
+                    Icon(Icons.Outlined.Fullscreen, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Dock", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
 
-        val customCmds = commands.filter { !it.builtin }
-        if (customCmds.isNotEmpty()) {
-            Text("Custom PC Macros", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextSecondary)
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                customCmds.chunked(2).forEach { pair ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        pair.forEach { cmd ->
-                            Surface(
-                                onClick = { if (connected) client.runCommand(cmd.id) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = OneColors.Surface,
-                                border = BorderStroke(1.dp, OneColors.AccentBorder),
-                                modifier = Modifier.weight(1f).height(76.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.fillMaxSize().padding(12.dp),
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    Text(cmd.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (cmd.description.isNotBlank()) {
-                                        Text(cmd.description, fontSize = 11.sp, color = OneColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
-                    }
+        if (showAddForm) {
+            TonalCard {
+                Text("Create Custom PC Command", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(selected = false, onClick = { newName = "Open Chrome"; newCmd = "start chrome"; newDesc = "Launch Google Chrome" }, label = { Text("Chrome", fontSize = 11.5.sp) })
+                    FilterChip(selected = false, onClick = { newName = "Task Manager"; newCmd = "taskmgr"; newDesc = "Open Task Manager" }, label = { Text("TaskMgr", fontSize = 11.5.sp) })
+                    FilterChip(selected = false, onClick = { newName = "Sleep 30m"; newCmd = "shutdown /s /t 1800"; newDesc = "Shut down in 30 min" }, label = { Text("Timer 30m", fontSize = 11.5.sp) })
+                }
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Label (e.g. Launch Steam)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newCmd,
+                    onValueChange = { newCmd = it },
+                    label = { Text("Windows command (e.g. start steam://)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newDesc,
+                    onValueChange = { newDesc = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        client.addCommand(newName.trim(), newCmd.trim(), newDesc.trim())
+                        newName = ""
+                        newCmd = ""
+                        newDesc = ""
+                        showAddForm = false
+                    },
+                    enabled = connected && newName.isNotBlank() && newCmd.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = OneColors.Accent, contentColor = OneColors.TextOnAccent)
+                ) {
+                    Text("Save Command", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
+
+        MacroPadDockGrid(
+            items = visibleItems,
+            connected = connected,
+            columns = 2,
+            iconSizePref = iconSizePref,
+            confirmDestructive = confirmDestructive,
+            onDeleteCustom = { id -> client.deleteCommand(id) }
+        )
     }
 }

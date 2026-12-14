@@ -83,7 +83,8 @@ fun SettingsScreen(
     val desktop2 by client.desktop2State.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Appearance", "Touchpad", "Stats", "Wireless", "Screen", "General")
+    val tabs = listOf("Appearance", "Touchpad", "Stats", "Wireless", "Macro Pad", "Screen", "General")
+    val commands by client.commands.collectAsState()
 
     // Theme & Appearance prefs
     var syncTheme by remember { mutableStateOf(appPrefs.getBoolean("sync_theme_to_pc", false)) }
@@ -127,6 +128,13 @@ fun SettingsScreen(
     // Screen prefs
     var defaultFps by remember { mutableIntStateOf(appPrefs.getInt("screen_default_fps", 60)) }
     var defaultRes by remember { mutableIntStateOf(appPrefs.getInt("screen_default_width", 1920)) }
+
+    // Macro Pad prefs
+    var macroIconSize by remember { mutableStateOf(appPrefs.getString("macro_icon_size", "medium") ?: "medium") }
+    var macroColumns by remember { mutableIntStateOf(appPrefs.getInt("macro_dock_columns", 4)) }
+    var macroConfirmDestructive by remember { mutableStateOf(appPrefs.getBoolean("macro_confirm_destructive", true)) }
+    var macroHiddenIds by remember { mutableStateOf(appPrefs.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()) }
+    val allMacros = remember(commands) { buildMacroPadCatalog(client, commands) }
 
     Column(
         modifier = Modifier
@@ -525,8 +533,89 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4: SCREEN & DESKTOP 2
+                // 4: MACRO PAD
                 4 -> {
+                    TonalCard {
+                        Text("Macro Pad & Dock Layout", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                        Text("Icon & Tile Size", fontSize = 12.5.sp, color = OneColors.TextSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("compact" to "Compact", "medium" to "Medium", "large" to "Large").forEach { (id, label) ->
+                                FilterChip(
+                                    selected = macroIconSize == id,
+                                    onClick = {
+                                        macroIconSize = id
+                                        appPrefs.edit().putString("macro_icon_size", id).apply()
+                                    },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = OneColors.BorderSubtle)
+                        Text("Landscape Dock Columns", fontSize = 12.5.sp, color = OneColors.TextSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(3, 4, 5).forEach { cols ->
+                                FilterChip(
+                                    selected = macroColumns == cols,
+                                    onClick = {
+                                        macroColumns = cols
+                                        appPrefs.edit().putInt("macro_dock_columns", cols).apply()
+                                    },
+                                    label = { Text("$cols Cols") }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = OneColors.BorderSubtle)
+                        SettingsToggleRow(
+                            "Confirm destructive commands",
+                            "Ask before running Sleep, Restart, or Shut Down",
+                            macroConfirmDestructive
+                        ) { enabled ->
+                            macroConfirmDestructive = enabled
+                            appPrefs.edit().putBoolean("macro_confirm_destructive", enabled).apply()
+                        }
+                    }
+
+                    TonalCard {
+                        Text("Visible Commands & Macros", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                        Text("Choose which items appear in Macro Pad, Macro Dock & Stats Dock.", fontSize = 11.5.sp, color = OneColors.TextMuted)
+                        allMacros.forEachIndexed { idx, item ->
+                            if (idx > 0) HorizontalDivider(color = OneColors.BorderSubtle)
+                            val shown = item.id !in macroHiddenIds
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(item.icon, contentDescription = null, tint = if (item.destructive) OneColors.Danger else OneColors.Accent, modifier = Modifier.size(18.dp))
+                                    Column {
+                                        Text(item.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1)
+                                        Text(item.subtitle, fontSize = 11.sp, color = OneColors.TextMuted, maxLines = 1)
+                                    }
+                                }
+                                Switch(
+                                    checked = shown,
+                                    onCheckedChange = { next ->
+                                        val updated = macroHiddenIds.toMutableSet().apply {
+                                            if (next) remove(item.id) else add(item.id)
+                                        }
+                                        macroHiddenIds = updated
+                                        appPrefs.edit().putStringSet("macro_hidden_ids", updated).apply()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5: SCREEN & DESKTOP 2
+                5 -> {
                     TonalCard {
                         Text("Screen Stream Defaults", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         Text("Target FPS", fontSize = 12.5.sp, color = OneColors.TextSecondary)
@@ -567,8 +656,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5: GENERAL & PERMISSIONS
-                5 -> {
+                // 6: GENERAL & PERMISSIONS
+                6 -> {
                     TonalCard {
                         Text("Android Permissions", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         val hasFiles = client.hasAllFilesAccess()

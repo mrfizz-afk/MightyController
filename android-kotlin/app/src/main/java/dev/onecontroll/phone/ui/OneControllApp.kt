@@ -56,7 +56,6 @@ enum class PhoneTab(val label: String) {
     AudioMixer("Audio Mixer"),
     Clipboard("Clipboard & Alerts"),
     Files("Files"),
-    Commands("Commands"),
     MacroPad("Macro Pad"),
     Connect("Connect"),
     Settings("Settings"),
@@ -79,6 +78,7 @@ fun OneControllApp() {
     var previousTab by remember { mutableStateOf(PhoneTab.Touchpad) }
     var statsFullscreen by remember { mutableStateOf(false) }
     var screenFullscreen by remember { mutableStateOf(false) }
+    var macroFullscreen by remember { mutableStateOf(false) }
     var screenMonitorIndex by remember { mutableIntStateOf(0) }
 
     // Keep foreground service running whenever connected so everything stays alive in background
@@ -134,6 +134,15 @@ fun OneControllApp() {
             onToggleFullscreen = { screenFullscreen = it },
             monitorIndex = screenMonitorIndex,
             onMonitorIndexChange = { screenMonitorIndex = it },
+        )
+        return
+    }
+
+    if (macroFullscreen && activeTab == PhoneTab.MacroPad) {
+        MacroPadScreen(
+            client = client,
+            fullscreen = true,
+            onToggleFullscreen = { macroFullscreen = it },
         )
         return
     }
@@ -292,19 +301,7 @@ fun OneControllApp() {
                         shape = RoundedCornerShape(12.dp)
                     )
                     NavigationDrawerItem(
-                        label = { Text("PC Commands", fontWeight = FontWeight.Medium) },
-                        selected = activeTab == PhoneTab.Commands,
-                        onClick = {
-                            activeTab = PhoneTab.Commands
-                            if (connected) client.requestCommands()
-                            scope.launch { drawerState.close() }
-                        },
-                        icon = { Icon(Icons.Outlined.Terminal, contentDescription = null) },
-                        colors = drawerColors,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("Macro Pad", fontWeight = FontWeight.Medium) },
+                        label = { Text("Macro Pad & Commands", fontWeight = FontWeight.Medium) },
                         selected = activeTab == PhoneTab.MacroPad,
                         onClick = {
                             activeTab = PhoneTab.MacroPad
@@ -382,7 +379,6 @@ fun OneControllApp() {
                                 PhoneTab.AudioMixer -> "Audio Mixer"
                                 PhoneTab.Clipboard -> "Clipboard & Alerts"
                                 PhoneTab.Files -> "File Share"
-                                PhoneTab.Commands -> "PC Commands"
                                 PhoneTab.MacroPad -> "Macro Pad"
                                 PhoneTab.Connect -> "Connect"
                                 PhoneTab.Settings -> "Settings"
@@ -494,8 +490,11 @@ fun OneControllApp() {
                     PhoneTab.AudioMixer -> AudioMixerScreen(client)
                     PhoneTab.Clipboard -> ClipboardAndAlertsScreen(client)
                     PhoneTab.Files -> FilesScreen(client)
-                    PhoneTab.Commands -> CommandsScreen(client)
-                    PhoneTab.MacroPad -> MacroPadScreen(client)
+                    PhoneTab.MacroPad -> MacroPadScreen(
+                        client = client,
+                        fullscreen = false,
+                        onToggleFullscreen = { macroFullscreen = it },
+                    )
                     PhoneTab.Settings -> SettingsScreen(client = client, onClose = { activeTab = previousTab })
                 }
             }

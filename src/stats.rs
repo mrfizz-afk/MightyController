@@ -19,6 +19,7 @@ pub struct StatsMonitor {
     pub stats_rx: watch::Receiver<SystemStatsPayload>,
     pub wireless: Arc<WirelessBatteryEngine>,
     pub force_wireless_refresh: Arc<AtomicBool>,
+    pub force_media_refresh: Arc<AtomicBool>,
 }
 
 impl StatsMonitor {
@@ -31,6 +32,7 @@ impl StatsMonitor {
             stats_rx,
             wireless: Arc::new(WirelessBatteryEngine::new()),
             force_wireless_refresh: Arc::new(AtomicBool::new(true)),
+            force_media_refresh: Arc::new(AtomicBool::new(true)),
         };
         mon.spawn_loop(on_battery_alert);
         mon
@@ -40,12 +42,17 @@ impl StatsMonitor {
         self.force_wireless_refresh.store(true, Ordering::Relaxed);
     }
 
+    pub fn trigger_media_refresh(&self) {
+        self.force_media_refresh.store(true, Ordering::Relaxed);
+    }
+
     fn spawn_loop(&self, on_battery_alert: Arc<dyn Fn(String, String) + Send + Sync>) {
         let active = self.active.clone();
         let interval_ms = self.interval_ms.clone();
         let tx = self.stats_tx.clone();
         let wireless = self.wireless.clone();
         let force_wireless = self.force_wireless_refresh.clone();
+        let force_media = self.force_media_refresh.clone();
 
         std::thread::spawn(move || {
             let mut sys = System::new_all();
@@ -123,9 +130,9 @@ impl StatsMonitor {
 
                 if tick % 5 == 0 {
                     cached_ping_ms = measure_ping_ms();
-                    cached_audio_output = audio_vol::get_default_output_name();
                 }
-                if tick % 3 == 0 {
+                if tick % 2 == 0 || force_media.swap(false, Ordering::Relaxed) {
+                    cached_audio_output = audio_vol::get_default_output_name();
                     cached_now_playing = query_now_playing();
                 }
                 if tick % 15 == 0 || force_wireless.swap(false, Ordering::Relaxed) {
@@ -219,7 +226,15 @@ impl StatsMonitor {
 
                 let _ = tx.send(payload);
                 let sleep_ms = interval_ms.load(Ordering::Relaxed).clamp(400, 5000);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                let mut slept = 0u64;
+                while slept < sleep_ms {
+                    if force_media.load(Ordering::Relaxed) || force_wireless.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk = (sleep_ms - slept).min(80);
+                    std::thread::sleep(Duration::from_millis(chunk));
+                    slept += chunk;
+                }
             }
         });
     }

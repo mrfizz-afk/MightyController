@@ -921,6 +921,7 @@ class OneControllClient(private val context: Context) {
                             val name = json.optString("name", "")
                             if (name.isNotBlank()) {
                                 _audioOutputName.value = name
+                                _systemStats.value = _systemStats.value.copy(audioOutputName = name)
                                 _toasts.tryEmit("Audio output: $name")
                             }
                         }
@@ -1137,7 +1138,16 @@ class OneControllClient(private val context: Context) {
     }
 
     fun setPhoneMic(enabled: Boolean) = sendJson(JSONObject().put("type", "set_phone_mic").put("enabled", enabled))
-    fun mediaControl(action: String) = sendJson(JSONObject().put("type", "media_control").put("action", action))
+    fun mediaControl(action: String) {
+        if (action == "play_pause") {
+            _systemStats.value.nowPlaying?.let { cur ->
+                _systemStats.value = _systemStats.value.copy(
+                    nowPlaying = cur.copy(isPlaying = !cur.isPlaying)
+                )
+            }
+        }
+        sendJson(JSONObject().put("type", "media_control").put("action", action))
+    }
     fun switchAudioOutput() = sendJson(JSONObject().put("type", "switch_audio_output"))
     fun syncTheme(themeId: String, accentId: String, isLight: Boolean) = sendJson(
         JSONObject()
