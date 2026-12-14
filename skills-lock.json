@@ -1,30 +1,42 @@
 {
-  "version": 1,
   "skills": {
     "android-compose-foundations": {
+      "computedHash": "",
       "source": "krutikJain/android-agent-skills",
-      "sourceType": "autoskills-registry",
-      "computedHash": "2fa62193bee29d68015b18b6473c1eb5db5618ed9d0209301259a0bb3f26d7e5"
+      "sourceType": "autoskills-registry"
     },
     "android-coroutines-flow": {
+      "computedHash": "",
       "source": "krutikJain/android-agent-skills",
-      "sourceType": "autoskills-registry",
-      "computedHash": "373c0ed1eb6fe061d38ac8ceee04bdb9380c4862596d5515984d5768a85d1aaf"
+      "sourceType": "autoskills-registry"
     },
     "android-kotlin-core": {
+      "computedHash": "",
       "source": "krutikJain/android-agent-skills",
-      "sourceType": "autoskills-registry",
-      "computedHash": "0a510e8fc8e64eb8ea1d2042a79a07f92eb10bf9b4f8461deea5cff4b745966a"
+      "sourceType": "autoskills-registry"
     },
     "android-networking-retrofit-okhttp": {
+      "computedHash": "",
       "source": "krutikJain/android-agent-skills",
-      "sourceType": "autoskills-registry",
-      "computedHash": "8cb3647f71f6904752a1681eb575ea1fda35cf7d769834b4034b9f52ac0d146e"
+      "sourceType": "autoskills-registry"
+    },
+    "design-mobile-apps": {
+      "computedHash": "",
+      "source": "sleekdotdesign/agent-skills",
+      "sourceType": "autoskills-registry"
     },
     "rust-best-practices": {
+      "computedHash": "",
       "source": "apollographql/skills",
-      "sourceType": "autoskills-registry",
-      "computedHash": "5ab83ce09897beb788b95be5fb855310ed5027551126befbd1e38ebc358d1c19"
+      "sourceType": "autoskills-registry"
+    },
+    "slint": {
+      "commit": "c2991ef3275c01ff92e74e44fecd623ec6aca621",
+      "computedHash": "963937e48cb017008dfd9c153e26069e278a3ee7504e7958ef753fd48a5e6275",
+      "skillPath": "skills/slint/SKILL.md",
+      "source": "slint-ui/ai-plugins",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
