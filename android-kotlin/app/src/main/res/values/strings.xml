@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="accessibility_fast_touch_desc">Enables ultra-low-latency remote touch, swipe, and navigation from your OneControll PC.</string>
+    <string name="accessibility_fast_touch_desc">Enables ultra-low-latency remote touch, swipe, and navigation from your MightyControl PC.</string>
 </resources>

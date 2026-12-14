@@ -665,7 +665,7 @@ fn read_codex_app_server(now_ms: u64) -> Option<Vec<AiTrackerSnapshot>> {
     let stdout = child.stdout.take()?;
     let mut reader = BufReader::new(stdout);
 
-    let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"onecontroll","title":"OneControll","version":"0.3.0"}}}"#;
+    let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"onecontroll","title":"MightyControl","version":"0.4.0"}}}"#;
     let initialized = r#"{"method":"initialized"}"#;
     let req = r#"{"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true,"supportsLunaReserve":false}}"#;
 

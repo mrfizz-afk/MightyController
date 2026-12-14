@@ -136,7 +136,7 @@ impl AiTrackerManager {
         tokio::spawn(async move {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(12))
-                .user_agent("OneControll/0.3.0")
+                .user_agent("MightyControl/0.4.0")
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
             let loopback_client = build_loopback_tls_client();

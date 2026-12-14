@@ -410,7 +410,7 @@ class OneControllService : LifecycleService() {
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "OneControll Active Session",
+                "MightyControl Active Session",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Keeps camera, microphone, and PC remote running in the background"
@@ -438,7 +438,7 @@ class OneControllService : LifecycleService() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("OneControll running")
+            .setContentTitle("MightyControl running")
             .setContentText(status)
             .setOngoing(true)
             .setContentIntent(pi)

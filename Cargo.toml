@@ -1,6 +1,6 @@
 [package]
 name = "one-controll"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["mrfizz-afk"]
 repository = "https://github.com/mrfizz-afk/MightyController"

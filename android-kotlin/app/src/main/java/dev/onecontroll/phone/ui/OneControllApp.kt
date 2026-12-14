@@ -229,7 +229,7 @@ fun OneControllApp() {
                             )
                         }
                         Column(Modifier.weight(1f)) {
-                            Text("OneControll", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = OneColors.TextPrimary)
+                            Text("MightyControl", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = OneColors.TextPrimary)
                             Text(
                                 if (connected) "Connected · ${pcName.ifBlank { "PC" }}" else "Not connected",
                                 fontSize = 12.sp,
@@ -419,7 +419,7 @@ fun OneControllApp() {
                                 PhoneTab.Gamepad -> "Gamepad"
                                 PhoneTab.Connect -> "Connect"
                                 PhoneTab.Settings -> "Settings"
-                                else -> "OneControll"
+                                else -> "MightyControl"
                             },
                             fontWeight = FontWeight.Bold,
                             fontSize = 17.sp,
@@ -639,7 +639,7 @@ fun ConnectScreen(client: OneControllClient) {
                         )
                         Text(
                             if (fastTouchEnabled) "Active via Accessibility · instant tap & swipe"
-                            else "Enable OneControll Fast Touch in Accessibility for zero-lag clicks",
+                            else "Enable MightyControl Fast Touch in Accessibility for zero-lag clicks",
                             fontSize = 11.5.sp,
                             color = if (fastTouchEnabled) OneColors.Success else OneColors.TextMuted
                         )
