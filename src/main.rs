@@ -305,6 +305,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..Default::default()
         }),
         phone_fs_tx,
+        phone_mirror: mirror.clone(),
         server_running: AtomicBool::new(false),
         ui_notify,
     });

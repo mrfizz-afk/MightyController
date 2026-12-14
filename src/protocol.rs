@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 /// - 0x01: PC -> Phone: Screen share JPEG frame
 /// - 0x02: Phone -> PC: Phone camera JPEG frame
 /// - 0x03: Phone -> PC: Phone mic PCM 16-bit LE mono @ 48000 Hz
+/// - 0x04: Phone -> PC: Phone screen mirror JPEG frame
 pub const BIN_SCREEN_JPEG: u8 = 0x01;
 pub const BIN_CAMERA_JPEG: u8 = 0x02;
 pub const BIN_MIC_PCM16: u8 = 0x03;
+pub const BIN_PHONE_SCREEN_JPEG: u8 = 0x04;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairRequest {
@@ -205,6 +207,7 @@ pub enum ServerMessage {
         is_light: bool,
     },
     AudioOutputChanged { name: String },
+    SetPhoneMirror { enabled: bool },
     Error { message: String },
 }
 

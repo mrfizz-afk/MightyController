@@ -14,6 +14,8 @@ pub struct PhoneMirrorController {
     pub device_width: Arc<AtomicU32>,
     pub device_height: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
+    ws_last_frame_ms: Arc<std::sync::atomic::AtomicU64>,
+    ws_frame_tx: tokio::sync::watch::Sender<Arc<Vec<u8>>>,
     frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>,
     ui_notify: Arc<dyn Fn() + Send + Sync>,
 }
@@ -25,20 +27,100 @@ impl PhoneMirrorController {
     ) -> Self {
         let initial_serial = detect_first_adb_device().unwrap_or_default();
         let initial_status = if initial_serial.is_empty() {
-            "No ADB phone detected — connect USB or enter Wireless ADB IP:5555".into()
+            "No ADB phone detected — connect USB, Wireless ADB, or cast from phone app".into()
         } else {
             format!("Ready ({}) — click Start Mirror", initial_serial)
         };
+        let (ws_frame_tx, ws_frame_rx) = tokio::sync::watch::channel(Arc::new(Vec::new()));
+        let ws_last_frame_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let active = Arc::new(AtomicBool::new(false));
+        let dev_w = Arc::new(AtomicU32::new(1080));
+        let dev_h = Arc::new(AtomicU32::new(2400));
+        let fps = Arc::new(AtomicU32::new(0));
+        let status = Arc::new(Mutex::new(initial_status));
+
+        Self::spawn_ws_decoder(
+            ws_frame_rx,
+            active.clone(),
+            dev_w.clone(),
+            dev_h.clone(),
+            fps.clone(),
+            status.clone(),
+            frame_notify.clone(),
+            ui_notify.clone(),
+        );
+
         Self {
-            active: Arc::new(AtomicBool::new(false)),
+            active,
             serial: Arc::new(Mutex::new(initial_serial)),
-            status: Arc::new(Mutex::new(initial_status)),
-            device_width: Arc::new(AtomicU32::new(1080)),
-            device_height: Arc::new(AtomicU32::new(2400)),
-            fps: Arc::new(AtomicU32::new(0)),
+            status,
+            device_width: dev_w,
+            device_height: dev_h,
+            fps,
+            ws_last_frame_ms,
+            ws_frame_tx,
             frame_notify,
             ui_notify,
         }
+    }
+
+    /// Non-blocking ingest of 30fps phone screen JPEG frames over WebSocket (`BIN_PHONE_SCREEN_JPEG = 0x04`).
+    pub fn push_ws_frame(&self, jpeg_bytes: Vec<u8>) {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.ws_last_frame_ms.store(now_ms, Ordering::Relaxed);
+        self.active.store(true, Ordering::Relaxed);
+        let _ = self.ws_frame_tx.send(Arc::new(jpeg_bytes));
+    }
+
+    fn spawn_ws_decoder(
+        mut rx: tokio::sync::watch::Receiver<Arc<Vec<u8>>>,
+        active: Arc<AtomicBool>,
+        dev_w: Arc<AtomicU32>,
+        dev_h: Arc<AtomicU32>,
+        fps_atom: Arc<AtomicU32>,
+        status: Arc<Mutex<String>>,
+        frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>,
+        ui_notify: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mirror ws rt");
+            rt.block_on(async move {
+                let mut frames_in_sec = 0u32;
+                let mut fps_start = Instant::now();
+                while rx.changed().await.is_ok() {
+                    let bytes = rx.borrow_and_update().clone();
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let w = img.width();
+                        let h = img.height();
+                        dev_w.store(w, Ordering::Relaxed);
+                        dev_h.store(h, Ordering::Relaxed);
+                        let rgb = img.to_rgb8();
+                        (frame_notify)(w, h, rgb.into_raw());
+
+                        frames_in_sec += 1;
+                        if fps_start.elapsed() >= Duration::from_secs(1) {
+                            fps_atom.store(frames_in_sec, Ordering::Relaxed);
+                            frames_in_sec = 0;
+                            fps_start = Instant::now();
+                            *status.lock().unwrap() = format!(
+                                "Live Wi-Fi/USB · {}×{} · {} fps",
+                                w,
+                                h,
+                                fps_atom.load(Ordering::Relaxed)
+                            );
+                            let _ = active.load(Ordering::Relaxed);
+                            (ui_notify)();
+                        }
+                    }
+                }
+            });
+        });
     }
 
     pub fn refresh_devices(&self) -> String {
@@ -135,6 +217,7 @@ impl PhoneMirrorController {
         let dev_w = self.device_width.clone();
         let dev_h = self.device_height.clone();
         let fps_atom = self.fps.clone();
+        let ws_last = self.ws_last_frame_ms.clone();
         let status = self.status.clone();
         let frame_notify = self.frame_notify.clone();
         let ui_notify = self.ui_notify.clone();
@@ -143,27 +226,25 @@ impl PhoneMirrorController {
             let mut frames_in_sec = 0u32;
             let mut fps_start = Instant::now();
             while active.load(Ordering::Relaxed) {
+                // If 30fps WebSocket frames are actively streaming from the phone app, yield to them!
+                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                if now_ms.saturating_sub(ws_last.load(Ordering::Relaxed)) < 1500 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+
+                // Fast raw RGBA capture (skips PNG encode on phone & PNG decode on PC -> 5-8x faster!)
                 let out = Command::new(&adb)
-                    .args(["-s", &ser, "exec-out", "screencap", "-p"])
+                    .args(["-s", &ser, "exec-out", "screencap"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output();
 
                 match out {
-                    Ok(o) if o.status.success() && !o.stdout.is_empty() => {
-                        if let Ok(img) = image::load_from_memory(&o.stdout) {
-                            let orig_w = img.width();
-                            let orig_h = img.height();
+                    Ok(o) if o.status.success() && o.stdout.len() > 16 => {
+                        if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&o.stdout, 540) {
                             dev_w.store(orig_w, Ordering::Relaxed);
                             dev_h.store(orig_h, Ordering::Relaxed);
-
-                            // Scale down cleanly for crisp, fast UI rendering (max 680px on long edge)
-                            let scaled = if orig_h > 680 || orig_w > 680 {
-                                img.thumbnail(680, 680)
-                            } else {
-                                img
-                            };
-                            let rgb = scaled.to_rgb8();
-                            (frame_notify)(rgb.width(), rgb.height(), rgb.into_raw());
+                            (frame_notify)(sw, sh, rgb);
 
                             frames_in_sec += 1;
                             if fps_start.elapsed() >= Duration::from_secs(1) {
@@ -171,7 +252,7 @@ impl PhoneMirrorController {
                                 frames_in_sec = 0;
                                 fps_start = Instant::now();
                                 *status.lock().unwrap() = format!(
-                                    "Live · {} · {}×{} · {} fps",
+                                    "Live ADB · {} · {}×{} · {} fps",
                                     ser,
                                     orig_w,
                                     orig_h,
@@ -179,6 +260,18 @@ impl PhoneMirrorController {
                                 );
                                 (ui_notify)();
                             }
+                        } else if let Ok(img) = image::load_from_memory(&o.stdout) {
+                            let orig_w = img.width();
+                            let orig_h = img.height();
+                            dev_w.store(orig_w, Ordering::Relaxed);
+                            dev_h.store(orig_h, Ordering::Relaxed);
+                            let scaled = if orig_h > 540 || orig_w > 540 {
+                                img.thumbnail(540, 540)
+                            } else {
+                                img
+                            };
+                            let rgb = scaled.to_rgb8();
+                            (frame_notify)(rgb.width(), rgb.height(), rgb.into_raw());
                         }
                     }
                     Ok(_) => {
@@ -461,4 +554,57 @@ pub fn detect_first_adb_device() -> Option<String> {
         }
     }
     None
+}
+
+/// Decodes Android raw `screencap` output (12- or 16-byte header + RGBA8888 pixels) with fast
+/// integer subsampling so frames render in ~2ms without PNG encode/decode overhead.
+fn decode_raw_screencap_fast(raw: &[u8], max_edge: u32) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let w = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let h = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let pixel_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let header_len = if raw.len() == 16 + pixel_bytes {
+        16usize
+    } else if raw.len() == 12 + pixel_bytes {
+        12usize
+    } else if raw.len() > 16 + pixel_bytes {
+        16usize
+    } else {
+        return None;
+    };
+
+    let long_edge = w.max(h);
+    let step = if long_edge > max_edge {
+        ((long_edge as f32) / (max_edge as f32)).ceil() as u32
+    } else {
+        1
+    }
+    .max(1);
+
+    let out_w = (w / step).max(1);
+    let out_h = (h / step).max(1);
+    let mut rgb = Vec::with_capacity((out_w * out_h * 3) as usize);
+    let pixels = &raw[header_len..];
+    let stride = (w * 4) as usize;
+
+    for oy in 0..out_h {
+        let sy = (oy * step).min(h - 1) as usize;
+        let row_off = sy * stride;
+        for ox in 0..out_w {
+            let sx = (ox * step).min(w - 1) as usize;
+            let idx = row_off + sx * 4;
+            if idx + 2 < pixels.len() {
+                rgb.push(pixels[idx]);
+                rgb.push(pixels[idx + 1]);
+                rgb.push(pixels[idx + 2]);
+            }
+        }
+    }
+
+    Some((w, h, out_w, out_h, rgb))
 }

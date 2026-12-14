@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -20,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -2110,6 +2113,10 @@ private fun LandscapeDockView(
     var macroColumns by remember { mutableIntStateOf(appPrefs.getInt("macro_dock_columns", 4)) }
     var macroConfirmDestructive by remember { mutableStateOf(appPrefs.getBoolean("macro_confirm_destructive", true)) }
     var macroHiddenIds by remember { mutableStateOf(appPrefs.getStringSet("macro_hidden_ids", emptySet()) ?: emptySet()) }
+    var showDockMixer by remember { mutableStateOf(false) }
+    val audioSessions by client.audioSessions.collectAsState()
+    val masterVolume by client.volumeLevel.collectAsState()
+    val masterMuted by client.volumeMuted.collectAsState()
 
     DisposableEffect(appPrefs) {
         val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
@@ -2273,6 +2280,40 @@ private fun LandscapeDockView(
                             )
                         }
                     }
+                    Surface(
+                        onClick = {
+                            val next = !showDockMixer
+                            showDockMixer = next
+                            if (next) {
+                                client.requestVolume()
+                                client.requestAudioSessions()
+                            }
+                        },
+                        shape = CircleShape,
+                        color = if (showDockMixer) accent.copy(alpha = 0.18f) else OneColors.Surface,
+                        border = BorderStroke(1.dp, if (showDockMixer) accent.copy(alpha = 0.55f) else OneColors.BorderSubtle)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Outlined.Tune, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = if (audioSessions.isNotEmpty()) "Mixer (${audioSessions.size})" else "Mixer",
+                                fontSize = 11.sp,
+                                fontWeight = if (showDockMixer) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (showDockMixer) accent else OneColors.TextSecondary,
+                                maxLines = 1
+                            )
+                            Icon(
+                                if (showDockMixer) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                contentDescription = null,
+                                tint = if (showDockMixer) accent else OneColors.TextMuted,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
                 }
                 Surface(
                     onClick = {
@@ -2307,6 +2348,216 @@ private fun LandscapeDockView(
                 Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Exit", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Expandable Per-App Audio Mixer Dropdown
+        AnimatedVisibility(visible = showDockMixer && connected) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = OneColors.Surface,
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Header + Master Volume row
+                    var masterLocal by remember { mutableFloatStateOf(masterVolume.toFloat()) }
+                    var masterDragging by remember { mutableStateOf(false) }
+                    var masterTouchMs by remember { mutableLongStateOf(0L) }
+                    var masterSentMs by remember { mutableLongStateOf(0L) }
+                    LaunchedEffect(masterVolume) {
+                        val settled = System.currentTimeMillis() - masterTouchMs > 500L
+                        if (!masterDragging && settled) masterLocal = masterVolume.toFloat()
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(
+                            onClick = { client.pressKey("vol_mute") },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                if (masterMuted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                contentDescription = "Mute Master",
+                                tint = if (masterMuted) OneColors.Danger else accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            "Master",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OneColors.TextPrimary,
+                            modifier = Modifier.width(54.dp)
+                        )
+                        Slider(
+                            value = masterLocal,
+                            onValueChange = {
+                                masterDragging = true
+                                masterTouchMs = System.currentTimeMillis()
+                                masterLocal = it
+                                if (masterTouchMs - masterSentMs >= 55L) {
+                                    masterSentMs = masterTouchMs
+                                    client.setVolume(it.toInt())
+                                }
+                            },
+                            onValueChangeFinished = {
+                                masterDragging = false
+                                masterTouchMs = System.currentTimeMillis()
+                                client.setVolume(masterLocal.toInt())
+                            },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.weight(1f).height(26.dp),
+                            colors = SliderDefaults.colors(
+                                thumbColor = if (masterMuted) OneColors.Danger else accent,
+                                activeTrackColor = if (masterMuted) OneColors.Danger else accent,
+                                inactiveTrackColor = OneColors.SurfaceHigh
+                            )
+                        )
+                        Text(
+                            "${masterLocal.toInt()}%",
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = OneColors.TextSecondary,
+                            modifier = Modifier.width(36.dp)
+                        )
+                        IconButton(
+                            onClick = {
+                                client.requestVolume()
+                                client.requestAudioSessions()
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { showDockMixer = false },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Close", tint = OneColors.TextMuted, modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    HorizontalDivider(color = OneColors.BorderSubtle)
+
+                    if (audioSessions.isEmpty()) {
+                        Text(
+                            "No active audio apps detected on PC right now.",
+                            fontSize = 11.5.sp,
+                            color = OneColors.TextMuted,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 155.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            audioSessions.chunked(2).forEach { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    pair.forEach { app ->
+                                        key(app.pid, app.name) {
+                                            var localVol by remember { mutableFloatStateOf(app.volume.toFloat()) }
+                                            var isDragging by remember { mutableStateOf(false) }
+                                            var lastTouchMs by remember { mutableLongStateOf(0L) }
+                                            var lastSentMs by remember { mutableLongStateOf(0L) }
+                                            LaunchedEffect(app.volume) {
+                                                val settled = System.currentTimeMillis() - lastTouchMs > 500L
+                                                if (!isDragging && settled) localVol = app.volume.toFloat()
+                                            }
+                                            Surface(
+                                                modifier = Modifier.weight(1f),
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = OneColors.Canvas,
+                                                border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    IconButton(
+                                                        onClick = { client.setAppMute(app.pid, !app.muted) },
+                                                        modifier = Modifier.size(26.dp)
+                                                    ) {
+                                                        Icon(
+                                                            if (app.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                                            contentDescription = "Mute ${app.name}",
+                                                            tint = if (app.muted) OneColors.Danger else accent,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                    }
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween
+                                                        ) {
+                                                            Text(
+                                                                app.name,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = OneColors.TextPrimary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f)
+                                                            )
+                                                            Text(
+                                                                "${localVol.toInt()}%",
+                                                                fontSize = 10.5.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                color = OneColors.TextSecondary
+                                                            )
+                                                        }
+                                                        Slider(
+                                                            value = localVol,
+                                                            onValueChange = {
+                                                                isDragging = true
+                                                                lastTouchMs = System.currentTimeMillis()
+                                                                localVol = it
+                                                                if (lastTouchMs - lastSentMs >= 55L) {
+                                                                    lastSentMs = lastTouchMs
+                                                                    client.setAppVolume(app.pid, it.toInt())
+                                                                }
+                                                            },
+                                                            onValueChangeFinished = {
+                                                                isDragging = false
+                                                                lastTouchMs = System.currentTimeMillis()
+                                                                client.setAppVolume(app.pid, localVol.toInt())
+                                                            },
+                                                            valueRange = 0f..100f,
+                                                            modifier = Modifier.fillMaxWidth().height(22.dp),
+                                                            colors = SliderDefaults.colors(
+                                                                thumbColor = if (app.muted) OneColors.Danger else accent,
+                                                                activeTrackColor = if (app.muted) OneColors.Danger else accent,
+                                                                inactiveTrackColor = OneColors.SurfaceHigh
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

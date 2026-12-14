@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicReference
 const val BIN_SCREEN_JPEG: Byte = 0x01
 const val BIN_CAMERA_JPEG: Byte = 0x02
 const val BIN_MIC_PCM16: Byte = 0x03
+const val BIN_PHONE_SCREEN_JPEG: Byte = 0x04
 
 data class DiscoveredPc(val pcName: String, val ip: String, val port: Int)
 data class SavedPc(val pcName: String, val ip: String, val port: Int, val token: String, val mac: String = "")

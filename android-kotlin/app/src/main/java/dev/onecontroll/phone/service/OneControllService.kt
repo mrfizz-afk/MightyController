@@ -28,6 +28,7 @@ import androidx.lifecycle.LifecycleService
 import dev.onecontroll.phone.MainActivity
 import dev.onecontroll.phone.media.CameraFrameEncoder
 import dev.onecontroll.phone.media.PhoneMicStreamer
+import dev.onecontroll.phone.media.PhoneScreenStreamer
 import dev.onecontroll.phone.net.AiApprovalRequest
 import dev.onecontroll.phone.net.AiPromptResult
 import dev.onecontroll.phone.net.OneControllClient
@@ -49,9 +50,14 @@ object OneControllSession {
     private var _client: OneControllClient? = null
     @Volatile
     private var _mic: PhoneMicStreamer? = null
+    @Volatile
+    private var _screenMirror: PhoneScreenStreamer? = null
 
     private val _cameraActive = MutableStateFlow(false)
     val cameraActive = _cameraActive.asStateFlow()
+
+    private val _phoneMirrorActive = MutableStateFlow(false)
+    val phoneMirrorActive = _phoneMirrorActive.asStateFlow()
 
     private val _useFrontCamera = MutableStateFlow(false)
     val useFrontCamera = _useFrontCamera.asStateFlow()
@@ -88,6 +94,37 @@ object OneControllSession {
         return _mic ?: synchronized(this) {
             _mic ?: PhoneMicStreamer(client(context), scope).also { _mic = it }
         }
+    }
+
+    fun screenMirror(context: Context): PhoneScreenStreamer {
+        val appCtx = context.applicationContext
+        return _screenMirror ?: synchronized(this) {
+            _screenMirror ?: PhoneScreenStreamer(client(appCtx)) {
+                _phoneMirrorActive.value = false
+                activeService?.updateNotification()
+            }.also { _screenMirror = it }
+        }
+    }
+
+    fun startPhoneMirror(context: Context, resultCode: Int, data: Intent) {
+        val appCtx = context.applicationContext
+        _phoneMirrorActive.value = true
+        val intent = Intent(appCtx, OneControllService::class.java).apply {
+            action = OneControllService.ACTION_START_PHONE_MIRROR
+            putExtra(OneControllService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(OneControllService.EXTRA_PROJECTION_DATA, data)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.startForegroundService(appCtx, intent)
+        } else {
+            appCtx.startService(intent)
+        }
+    }
+
+    fun stopPhoneMirror(context: Context) {
+        _phoneMirrorActive.value = false
+        screenMirror(context).stop()
+        activeService?.updateNotification()
     }
 
     fun ensureForegroundService(context: Context) {
@@ -163,6 +200,7 @@ object OneControllSession {
     fun disconnectAll(context: Context) {
         stopCamera(context)
         stopMic(context)
+        stopPhoneMirror(context)
         client(context).disconnect()
         context.applicationContext.stopService(Intent(context.applicationContext, OneControllService::class.java))
     }
@@ -174,6 +212,9 @@ class OneControllService : LifecycleService() {
         private const val AI_CHANNEL_ID = "onecontroll_ai_approvals"
         private const val NOTIF_ID = 1001
         const val ACTION_AI_APPROVAL_DECISION = "dev.onecontroll.phone.AI_APPROVAL_DECISION"
+        const val ACTION_START_PHONE_MIRROR = "dev.onecontroll.phone.START_PHONE_MIRROR"
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_PROJECTION_DATA = "projection_data"
         private const val EXTRA_APPROVAL_ID = "approval_id"
         private const val EXTRA_DECISION = "decision"
         private const val EXTRA_NOTIF_ID = "notif_id"
@@ -310,6 +351,25 @@ class OneControllService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_START_PHONE_MIRROR) {
+            promoteForeground()
+            val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, android.app.Activity.RESULT_CANCELED)
+            @Suppress("DEPRECATION")
+            val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+            } else {
+                intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+            }
+            if (data != null) {
+                val ok = OneControllSession.screenMirror(this).start(this, resultCode, data)
+                if (!ok) {
+                    OneControllSession.stopPhoneMirror(this)
+                }
+            } else {
+                OneControllSession.stopPhoneMirror(this)
+            }
+            return START_STICKY
+        }
         if (intent?.action == ACTION_AI_APPROVAL_DECISION) {
             val aprId = intent.getStringExtra(EXTRA_APPROVAL_ID)
             val decision = intent.getStringExtra(EXTRA_DECISION) ?: "allow"
@@ -371,6 +431,7 @@ class OneControllService : LifecycleService() {
         if (OneControllSession.cameraActive.value) parts.add("Camera")
         if (OneControllSession.mic(this).active.value) parts.add("Mic")
         if (OneControllSession.client(this).streaming.value) parts.add("Screen")
+        if (OneControllSession.phoneMirrorActive.value) parts.add("Cast")
         val status = if (parts.isEmpty()) "Connected to PC" else "Active: ${parts.joinToString(" · ")}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -398,6 +459,9 @@ class OneControllService : LifecycleService() {
                 }
                 if (hasMic && OneControllSession.mic(this).active.value) {
                     type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (OneControllSession.phoneMirrorActive.value) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 }
             }
             runCatching { startForeground(NOTIF_ID, notif, type) }

@@ -10,6 +10,7 @@ use crate::pairing;
 use crate::protocol::{
     ClientMessage, ClipboardEntry, DiscoveryReply, NotificationItem, PairRequest, PairResponse,
     PhoneFsEntry, PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
+    BIN_PHONE_SCREEN_JPEG,
 };
 use crate::screen::ScreenStreamer;
 use crate::stats::{self, StatsMonitor};
@@ -87,6 +88,7 @@ pub struct HostState {
     pub clipboard_tx: broadcast::Sender<String>,
     pub phone_fs: Mutex<PhoneFsState>,
     pub phone_fs_tx: broadcast::Sender<ServerMessage>,
+    pub phone_mirror: Arc<crate::phone_mirror::PhoneMirrorController>,
     pub server_running: std::sync::atomic::AtomicBool,
     pub ui_notify: Arc<dyn Fn() + Send + Sync>,
 }
@@ -562,6 +564,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
                                 }
                                 BIN_MIC_PCM16 => {
                                     state.media.push_mic_pcm16(payload);
+                                }
+                                BIN_PHONE_SCREEN_JPEG => {
+                                    state.phone_mirror.push_ws_frame(payload.to_vec());
                                 }
                                 _ => {}
                             }

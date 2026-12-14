@@ -1,10 +1,14 @@
 package dev.onecontroll.phone.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -529,6 +533,63 @@ fun ConnectScreen(client: OneControllClient) {
     ) {
         if (connected) {
             val ctx = LocalContext.current
+            val mirrorActive by OneControllSession.phoneMirrorActive.collectAsState()
+            val mirrorFps by remember(ctx) { OneControllSession.screenMirror(ctx).fps }.collectAsState()
+            val projectionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { res ->
+                val data = res.data
+                if (res.resultCode == Activity.RESULT_OK && data != null) {
+                    OneControllSession.startPhoneMirror(ctx, res.resultCode, data)
+                }
+            }
+
+            TonalCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            "Cast Phone Screen to PC",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OneColors.TextPrimary
+                        )
+                        Text(
+                            if (mirrorActive) "Streaming live @ $mirrorFps FPS (WebSocket)"
+                            else "Stream phone display at 30 FPS to PC Phone Mirror",
+                            fontSize = 12.sp,
+                            color = if (mirrorActive) OneColors.Accent else OneColors.TextSecondary
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            if (mirrorActive) {
+                                OneControllSession.stopPhoneMirror(ctx)
+                            } else {
+                                val mgr = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                                if (mgr != null) {
+                                    projectionLauncher.launch(mgr.createScreenCaptureIntent())
+                                }
+                            }
+                        },
+                        modifier = Modifier.height(42.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (mirrorActive) OneColors.Danger else OneColors.Accent,
+                            contentColor = OneColors.TextOnAccent
+                        )
+                    ) {
+                        Text(
+                            if (mirrorActive) "Stop Cast" else "Start Cast",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             OutlinedButton(
                 onClick = { OneControllSession.disconnectAll(ctx) },
                 modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -848,54 +909,101 @@ fun TouchpadScreen(client: OneControllClient) {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downTime = System.currentTimeMillis()
                             var totalMovedDp = 0f
+                            var multiMovedDp = 0f
                             var prevX = down.position.x
                             var prevY = down.position.y
                             var remX = 0f
                             var remY = 0f
+                            var smoothDx = 0f
+                            var smoothDy = 0f
+                            var lastSendMs = 0L
                             var scrollRem = 0f
-                            var wasTwoFinger = false
+                            var maxFingers = 1
 
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val pressed = event.changes.filter { it.pressed }
                                 if (pressed.isEmpty()) {
+                                    // Flush any remaining whole pixels before tap/release check
+                                    val flushX = remX.toInt()
+                                    val flushY = remY.toInt()
+                                    if (flushX != 0 || flushY != 0) {
+                                        client.mouseMove(flushX, flushY)
+                                    }
                                     val elapsed = System.currentTimeMillis() - downTime
-                                    if (tapClickState.value && !wasTwoFinger && totalMovedDp < 6.5f) {
-                                        if (elapsed > 420) {
-                                            client.mouseClick("right", false)
-                                        } else if (System.currentTimeMillis() - lastTapMs < 280) {
-                                            client.mouseClick("left", true)
-                                            lastTapMs = 0L
-                                        } else {
-                                            client.mouseClick("left", false)
-                                            lastTapMs = System.currentTimeMillis()
+                                    if (tapClickState.value) {
+                                        when {
+                                            maxFingers >= 3 && multiMovedDp < 10f && elapsed < 350L -> {
+                                                client.mouseClick("middle", false)
+                                                lastTapMs = 0L
+                                            }
+                                            maxFingers == 2 && multiMovedDp < 8f && elapsed < 320L -> {
+                                                client.mouseClick("right", false)
+                                                lastTapMs = 0L
+                                            }
+                                            maxFingers == 1 && totalMovedDp < 6.5f -> {
+                                                if (elapsed > 420) {
+                                                    client.mouseClick("right", false)
+                                                } else if (System.currentTimeMillis() - lastTapMs < 280) {
+                                                    client.mouseClick("left", true)
+                                                    lastTapMs = 0L
+                                                } else {
+                                                    client.mouseClick("left", false)
+                                                    lastTapMs = System.currentTimeMillis()
+                                                }
+                                            }
                                         }
                                     }
                                     break
                                 }
                                 if (pressed.size >= 2) {
-                                    wasTwoFinger = true
+                                    val firstMulti = maxFingers < 2
+                                    if (pressed.size > maxFingers) maxFingers = pressed.size
                                     val avgY = pressed.map { it.position.y }.average().toFloat()
-                                    val dyDp = (avgY - prevY) / densityFactor
-                                    prevY = avgY
-                                    val dir = if (naturalScrollState.value) -1f else 1f
-                                    scrollRem += dyDp * dir * 0.16f * scrollSpeedState.value
-                                    val ticks = scrollRem.toInt()
-                                    if (ticks != 0) {
-                                        client.mouseScroll(0, ticks)
-                                        scrollRem -= ticks
+                                    if (firstMulti) {
+                                        prevY = avgY
+                                    } else {
+                                        val dyDp = (avgY - prevY) / densityFactor
+                                        prevY = avgY
+                                        multiMovedDp += abs(dyDp)
+                                        if (abs(dyDp) > 0.15f) {
+                                            val dir = if (naturalScrollState.value) -1f else 1f
+                                            scrollRem += dyDp * dir * 0.16f * scrollSpeedState.value
+                                            val ticks = scrollRem.toInt()
+                                            if (ticks != 0) {
+                                                client.mouseScroll(0, ticks)
+                                                scrollRem -= ticks
+                                            }
+                                        }
                                     }
                                     pressed.forEach { it.consume() }
                                 } else {
+                                    if (maxFingers > 1) {
+                                        // Avoid jump when lifting second finger
+                                        prevX = pressed.first().position.x
+                                        prevY = pressed.first().position.y
+                                        pressed.first().consume()
+                                        continue
+                                    }
                                     val p = pressed.first()
-                                    val dxDp = (p.position.x - prevX) / densityFactor
-                                    val dyDp = (p.position.y - prevY) / densityFactor
+                                    val rawDxDp = (p.position.x - prevX) / densityFactor
+                                    val rawDyDp = (p.position.y - prevY) / densityFactor
                                     prevX = p.position.x
                                     prevY = p.position.y
-                                    val distDp = kotlin.math.hypot(dxDp, dyDp)
-                                    totalMovedDp += distDp
-                                    if (distDp > 0.05f) {
-                                        // Smooth ballistic acceleration: 1:1 ultra-precise on slow moves, progressive on flicks
+                                    val rawDistDp = kotlin.math.hypot(rawDxDp, rawDyDp)
+                                    totalMovedDp += rawDistDp
+
+                                    // Deadzone + adaptive exponential smoothing eliminate digitizer jitter
+                                    if (rawDistDp > 0.18f) {
+                                        val alpha = when {
+                                            rawDistDp < 1.0f -> 0.38f
+                                            rawDistDp < 4.0f -> 0.56f
+                                            else -> 0.80f
+                                        }
+                                        smoothDx = smoothDx * (1f - alpha) + rawDxDp * alpha
+                                        smoothDy = smoothDy * (1f - alpha) + rawDyDp * alpha
+                                        val distDp = kotlin.math.hypot(smoothDx, smoothDy)
+
                                         val accelMult = if (!useAccelState.value) {
                                             1.0f
                                         } else when {
@@ -905,15 +1013,21 @@ fun TouchpadScreen(client: OneControllClient) {
                                             else -> 1.95f.coerceAtMost(1.92f + (distDp - 10.0f) * 0.04f)
                                         }
                                         val scale = dpiScaleState.value * accelMult
-                                        remX += dxDp * scale
-                                        remY += dyDp * scale
+                                        remX += smoothDx * scale
+                                        remY += smoothDy * scale
+
+                                        val nowMs = System.currentTimeMillis()
                                         val outX = remX.toInt()
                                         val outY = remY.toInt()
-                                        if (outX != 0 || outY != 0) {
+                                        if ((outX != 0 || outY != 0) && (nowMs - lastSendMs >= 8L || abs(outX) >= 2 || abs(outY) >= 2)) {
                                             client.mouseMove(outX, outY)
                                             remX -= outX
                                             remY -= outY
+                                            lastSendMs = nowMs
                                         }
+                                    } else {
+                                        smoothDx *= 0.5f
+                                        smoothDy *= 0.5f
                                     }
                                     p.consume()
                                 }
@@ -930,7 +1044,7 @@ fun TouchpadScreen(client: OneControllClient) {
                         color = if (connected) OneColors.TextSecondary else OneColors.TextMuted
                     )
                     Text(
-                        if (connected) "Move · Tap click · Hold right-click · 2-finger scroll" else "Tap Pair PC above to connect",
+                        if (connected) "Move · Tap click · 2-finger tap right · 3-finger middle" else "Tap Pair PC above to connect",
                         fontSize = 11.5.sp,
                         color = OneColors.TextMuted
                     )
