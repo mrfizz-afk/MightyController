@@ -1196,7 +1196,30 @@ fun AudioMixerScreen(client: OneControllClient) {
         }
 
         TonalCard {
-            Text("Master Output", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Master Output", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                    val outName by client.audioOutputName.collectAsState()
+                    if (outName.isNotBlank()) {
+                        Text(outName, fontSize = 11.5.sp, color = OneColors.Accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                FilledTonalButton(
+                    onClick = { client.switchAudioOutput() },
+                    enabled = connected,
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(Icons.Outlined.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Switch", fontSize = 12.sp)
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(onClick = { client.pressKey("volume_mute") }, enabled = connected, modifier = Modifier.size(44.dp)) {
                     Icon(
@@ -1604,6 +1627,103 @@ fun ClipboardAndAlertsScreen(client: OneControllClient) {
                         if (n.body.isNotEmpty()) {
                             Text(n.body, fontSize = 12.sp, color = OneColors.TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MacroPadScreen(client: OneControllClient) {
+    val connected by client.connected.collectAsState()
+    val commands by client.commands.collectAsState()
+
+    val quickMacros = listOf(
+        Triple("Play / Pause", Icons.Outlined.PlayArrow) { client.mediaControl("play_pause") },
+        Triple("Next Track", Icons.Outlined.SkipNext) { client.mediaControl("next") },
+        Triple("Prev Track", Icons.Outlined.SkipPrevious) { client.mediaControl("prev") },
+        Triple("Mute Audio", Icons.AutoMirrored.Outlined.VolumeOff) { client.pressKey("volume_mute") },
+        Triple("Switch Output", Icons.Outlined.Headphones) { client.switchAudioOutput() },
+        Triple("Task View", Icons.Outlined.ViewCarousel) { client.pressKey("win_tab") },
+        Triple("Screenshot", Icons.Outlined.ScreenshotMonitor) { client.pressKey("print_screen") },
+        Triple("Lock PC", Icons.Outlined.Lock) { client.runCommand("builtin-lock") },
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column {
+            Text("Macro Pad", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+            Text(
+                if (connected) "1-tap Stream Deck shortcuts & custom PC actions" else "Connect to PC to trigger macros",
+                fontSize = 12.sp,
+                color = OneColors.TextSecondary
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            quickMacros.chunked(2).forEach { pair ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    pair.forEach { (label, icon, action) ->
+                        Surface(
+                            onClick = { if (connected) action() },
+                            shape = RoundedCornerShape(14.dp),
+                            color = OneColors.Surface,
+                            border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                            modifier = Modifier.weight(1f).height(84.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxSize().padding(12.dp),
+                                verticalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(OneColors.AccentContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(icon, contentDescription = label, tint = OneColors.Accent, modifier = Modifier.size(18.dp))
+                                }
+                                Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val customCmds = commands.filter { !it.builtin }
+        if (customCmds.isNotEmpty()) {
+            Text("Custom PC Macros", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextSecondary)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                customCmds.chunked(2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        pair.forEach { cmd ->
+                            Surface(
+                                onClick = { if (connected) client.runCommand(cmd.id) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = OneColors.Surface,
+                                border = BorderStroke(1.dp, OneColors.AccentBorder),
+                                modifier = Modifier.weight(1f).height(76.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize().padding(12.dp),
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(cmd.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (cmd.description.isNotBlank()) {
+                                        Text(cmd.description, fontSize = 11.sp, color = OneColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }

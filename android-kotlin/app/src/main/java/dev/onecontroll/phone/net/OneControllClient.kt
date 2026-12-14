@@ -216,6 +216,13 @@ data class RemoteAiTracker(
     val error: String?,
 )
 
+data class NowPlayingInfo(
+    val title: String,
+    val artist: String,
+    val appName: String,
+    val isPlaying: Boolean,
+)
+
 data class SystemStats(
     val cpuName: String = "CPU",
     val cpuPercent: Float = 0f,
@@ -240,6 +247,8 @@ data class SystemStats(
     val wirelessBatteries: List<WirelessBattery> = emptyList(),
     val wirelessAlertSettings: WirelessAlertSettings = WirelessAlertSettings(),
     val wirelessBackend: String = "Native",
+    val nowPlaying: NowPlayingInfo? = null,
+    val audioOutputName: String = "",
 )
 
 class OneControllClient(private val context: Context) {
@@ -268,6 +277,12 @@ class OneControllClient(private val context: Context) {
 
     private val _screenFrame = MutableStateFlow<Bitmap?>(null)
     val screenFrame = _screenFrame.asStateFlow()
+
+    private val _audioOutputName = MutableStateFlow("")
+    val audioOutputName = _audioOutputName.asStateFlow()
+
+    private val _themeSyncEvents = MutableSharedFlow<Triple<String, String, Boolean>>(extraBufferCapacity = 8)
+    val themeSyncEvents = _themeSyncEvents.asSharedFlow()
 
     // Dedicated latest-frame-only decoder with 2-slot double-buffered mutable RGB_565 Bitmap reuse
     // (eliminates ~800 KB-1.8 MB per-frame GC allocations while keeping Compose thread-safe!)
@@ -857,6 +872,17 @@ class OneControllClient(private val context: Context) {
                                     notifyFull = alertObj.optBoolean("notify_full", true),
                                 )
                             } else WirelessAlertSettings()
+                            val npObj = json.optJSONObject("now_playing")
+                            val nowPlaying = if (npObj != null && npObj.optString("title", "").isNotBlank()) {
+                                NowPlayingInfo(
+                                    title = npObj.optString("title", ""),
+                                    artist = npObj.optString("artist", ""),
+                                    appName = npObj.optString("app_name", "Media"),
+                                    isPlaying = npObj.optBoolean("is_playing", false),
+                                )
+                            } else null
+                            val outDev = json.optString("audio_output_name", "")
+                            if (outDev.isNotBlank()) _audioOutputName.value = outDev
                             _systemStats.value = SystemStats(
                                 cpuName = json.optString("cpu_name", "CPU"),
                                 cpuPercent = json.optDouble("cpu_percent", 0.0).toFloat(),
@@ -881,7 +907,22 @@ class OneControllClient(private val context: Context) {
                                 wirelessBatteries = battList,
                                 wirelessAlertSettings = alertSettings,
                                 wirelessBackend = json.optString("wireless_backend", "Native"),
+                                nowPlaying = nowPlaying,
+                                audioOutputName = outDev,
                             )
+                        }
+                        "theme_sync" -> {
+                            val t = json.optString("theme_id", "graphite")
+                            val a = json.optString("accent_id", "teal")
+                            val l = json.optBoolean("is_light", false)
+                            _themeSyncEvents.tryEmit(Triple(t, a, l))
+                        }
+                        "audio_output_changed" -> {
+                            val name = json.optString("name", "")
+                            if (name.isNotBlank()) {
+                                _audioOutputName.value = name
+                                _toasts.tryEmit("Audio output: $name")
+                            }
                         }
                         "phone_fs_list" -> {
                             val reqId = json.optString("req_id", "")
@@ -1096,6 +1137,15 @@ class OneControllClient(private val context: Context) {
     }
 
     fun setPhoneMic(enabled: Boolean) = sendJson(JSONObject().put("type", "set_phone_mic").put("enabled", enabled))
+    fun mediaControl(action: String) = sendJson(JSONObject().put("type", "media_control").put("action", action))
+    fun switchAudioOutput() = sendJson(JSONObject().put("type", "switch_audio_output"))
+    fun syncTheme(themeId: String, accentId: String, isLight: Boolean) = sendJson(
+        JSONObject()
+            .put("type", "sync_theme")
+            .put("theme_id", themeId)
+            .put("accent_id", accentId)
+            .put("is_light", isLight)
+    )
     fun setPhoneCamera(enabled: Boolean) = sendJson(JSONObject().put("type", "set_phone_camera").put("enabled", enabled))
     fun setDesktop2(enabled: Boolean) = sendJson(JSONObject().put("type", "set_desktop2").put("enabled", enabled))
     fun setDesktop2InputMode(isolated: Boolean) = sendJson(JSONObject().put("type", "set_desktop2_input_mode").put("isolated", isolated))

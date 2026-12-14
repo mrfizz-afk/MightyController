@@ -6,8 +6,9 @@ import { RemoteView } from "views/remote.slint";
 import { FilesView } from "views/files.slint";
 import { CommandsView } from "views/commands.slint";
 import { PhoneMirrorView } from "views/phone_mirror.slint";
+import { SettingsView } from "views/settings.slint";
 
-export { TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem }
+export { Theme, TrustedDeviceItem, FileTransferItem, CustomCommandItem, ActivityItem }
 
 component NavRailItem inherits Rectangle {
     in property <string> label;
@@ -116,6 +117,12 @@ export component AppWindow inherits Window {
     in property <string> mirror-status: "No ADB phone detected";
     in property <image> mirror-frame;
 
+    // Theme & Settings state
+    in-out property <string> theme-id: "graphite";
+    in-out property <string> accent-id: "teal";
+    in-out property <bool> is-light: false;
+    in-out property <bool> sync-theme: false;
+
     // Transient status message
     in property <string> status-banner: "";
 
@@ -168,6 +175,8 @@ export component AppWindow inherits Window {
     callback phone-rotate();
     callback phone-notifications();
     callback launch-scrcpy();
+    callback set-theme(string, string, bool);
+    callback set-sync-theme(bool);
 
     HorizontalLayout {
         // Left navigation rail
@@ -274,6 +283,23 @@ export component AppWindow inherits Window {
                                 border-radius: 3px;
                                 border-width: 1.5px;
                                 border-color: root.active-tab == 4 ? Theme.accent : Theme.text-secondary;
+                                background: transparent;
+                            }
+                        }
+                    }
+
+                    NavRailItem {
+                        label: "Settings";
+                        selected: root.active-tab == 5;
+                        clicked => { root.active-tab = 5; }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                border-radius: 8px;
+                                border-width: 2px;
+                                border-color: root.active-tab == 5 ? Theme.accent : Theme.text-secondary;
                                 background: transparent;
                             }
                         }
@@ -455,6 +481,23 @@ export component AppWindow inherits Window {
                 phone-rotate => { root.phone-rotate(); }
                 phone-notifications => { root.phone-notifications(); }
                 launch-scrcpy => { root.launch-scrcpy(); }
+            }
+
+            if root.active-tab == 5 : SettingsView {
+                vertical-stretch: 1;
+                theme-id: root.theme-id;
+                accent-id: root.accent-id;
+                is-light: root.is-light;
+                sync-theme: root.sync-theme;
+                lan-address: root.lan-address;
+                download-dir: root.download-dir;
+                allow-mouse <=> root.allow-mouse;
+                allow-keyboard <=> root.allow-keyboard;
+                allow-clipboard <=> root.allow-clipboard;
+                set-theme(t, a, l) => { root.set-theme(t, a, l); }
+                set-sync-theme(s) => { root.set-sync-theme(s); }
+                permissions-changed => { root.permissions-changed(); }
+                open-download-folder => { root.open-download-folder(); }
             }
         }
     }

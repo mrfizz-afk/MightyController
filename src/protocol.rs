@@ -129,6 +129,16 @@ pub enum ClientMessage {
         /// None = clear all devices
         key: Option<String>,
     },
+    MediaControl {
+        /// "play_pause" | "next" | "prev"
+        action: String,
+    },
+    SwitchAudioOutput,
+    SyncTheme {
+        theme_id: String,
+        accent_id: String,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +199,12 @@ pub enum ServerMessage {
         #[serde(default)]
         dest_dir: String,
     },
+    ThemeSync {
+        theme_id: String,
+        accent_id: String,
+        is_light: bool,
+    },
+    AudioOutputChanged { name: String },
     Error { message: String },
 }
 
@@ -398,6 +414,14 @@ fn default_neg_one() -> i16 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NowPlayingInfo {
+    pub title: String,
+    pub artist: String,
+    pub app_name: String,
+    pub is_playing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SystemStatsPayload {
     pub cpu_name: String,
     pub cpu_percent: f32,
@@ -425,6 +449,10 @@ pub struct SystemStatsPayload {
     pub wireless_alert_settings: WirelessAlertSettings,
     #[serde(default)]
     pub wireless_backend: String,
+    #[serde(default)]
+    pub now_playing: Option<NowPlayingInfo>,
+    #[serde(default)]
+    pub audio_output_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

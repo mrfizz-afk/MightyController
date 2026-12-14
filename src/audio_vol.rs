@@ -523,3 +523,94 @@ pub fn get_master_volume() -> (u8, bool) {
     })
     .unwrap_or((50, false))
 }
+
+pub fn get_default_output_name() -> String {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+        .unwrap_or_else(|| "Default Speakers".into())
+}
+
+/// Cycles the Windows default playback device (e.g., Headset <-> Speakers) using IPolicyConfig COM.
+pub fn cycle_windows_audio_output() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+[Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPolicyConfig {
+    int GetMixFormat(string id, IntPtr fmt);
+    int GetDeviceFormat(string id, int def, IntPtr fmt);
+    int ResetDeviceFormat(string id);
+    int SetDeviceFormat(string id, IntPtr ep, IntPtr mix);
+    int GetProcessingPeriod(string id, int def, IntPtr pm, IntPtr pd);
+    int SetProcessingPeriod(string id, IntPtr pm);
+    int GetShareMode(string id, IntPtr mode);
+    int SetShareMode(string id, IntPtr mode);
+    int GetPropertyValue(string id, int store, IntPtr key, IntPtr pv);
+    int SetPropertyValue(string id, int store, IntPtr key, IntPtr pv);
+    int SetDefaultEndpoint(string id, int role);
+    int SetEndpointVisibility(string id, int vis);
+}
+[ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]
+class PolicyConfigClient {}
+
+public static class AudioSwitcher {
+    public static void SetDefault(string id) {
+        var cfg = (IPolicyConfig)(new PolicyConfigClient());
+        cfg.SetDefaultEndpoint(id, 0);
+        cfg.SetDefaultEndpoint(id, 1);
+        cfg.SetDefaultEndpoint(id, 2);
+    }
+}
+"@
+$cur = Get-CimInstance -Namespace root/cimv2 -ClassName Win32_SoundDevice -ErrorAction SilentlyContinue | Out-Null
+$regPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
+$active = @()
+Get-ChildItem $regPath -ErrorAction SilentlyContinue | ForEach-Object {
+    $st = (Get-ItemProperty $_.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState
+    if ($st -eq 1) {
+        $props = Get-ItemProperty (Join-Path $_.PSPath 'Properties') -ErrorAction SilentlyContinue
+        $friendly = $props.'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+        $desc = $props.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
+        $label = if ($friendly -and $desc) { "$friendly ($desc)" } elseif ($friendly) { $friendly } else { $_.PSChildName }
+        $active += [PSCustomObject]@{ Id = "{0.0.0.00000000}.$($_.PSChildName)"; Name = $label }
+    }
+}
+if ($active.Count -lt 2) {
+    Write-Output "SINGLE"
+    exit 0
+}
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+$sorted = $active | Sort-Object Name
+$stateFile = Join-Path $env:LOCALAPPDATA 'OneControll\last_audio_idx.txt'
+$idx = 0
+if (Test-Path $stateFile) {
+    $raw = Get-Content $stateFile -ErrorAction SilentlyContinue
+    if ($raw -match '^\d+$') { $idx = ([int]$raw + 1) % $sorted.Count }
+}
+$next = $sorted[$idx]
+[AudioSwitcher]::SetDefault($next.Id)
+$null = New-Item -ItemType Directory -Force -Path (Split-Path $stateFile)
+Set-Content -Path $stateFile -Value $idx
+Write-Output $next.Name
+"#;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to switch audio: {}", e))?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if txt == "SINGLE" {
+        Ok(get_default_output_name())
+    } else if !txt.is_empty() && out.status.success() {
+        Ok(txt)
+    } else {
+        Ok(get_default_output_name())
+    }
+}

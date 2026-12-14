@@ -1,4 +1,5 @@
-use crate::protocol::{DiskStat, ProcessInfo, SystemStatsPayload};
+use crate::audio_vol;
+use crate::protocol::{DiskStat, NowPlayingInfo, ProcessInfo, SystemStatsPayload};
 use crate::wireless_battery::WirelessBatteryEngine;
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
@@ -57,6 +58,8 @@ impl StatsMonitor {
             let mut cached_ping_ms: Option<f32> = None;
             let mut cached_batteries = Vec::new();
             let mut cached_wireless_backend = "Native".to_string();
+            let mut cached_now_playing: Option<NowPlayingInfo> = None;
+            let mut cached_audio_output = audio_vol::get_default_output_name();
 
             loop {
                 if !active.load(Ordering::Relaxed) || tx.receiver_count() <= 1 {
@@ -120,6 +123,10 @@ impl StatsMonitor {
 
                 if tick % 5 == 0 {
                     cached_ping_ms = measure_ping_ms();
+                    cached_audio_output = audio_vol::get_default_output_name();
+                }
+                if tick % 3 == 0 {
+                    cached_now_playing = query_now_playing();
                 }
                 if tick % 15 == 0 || force_wireless.swap(false, Ordering::Relaxed) {
                     let (devs, backend, alerts) = wireless.poll();
@@ -206,6 +213,8 @@ impl StatsMonitor {
                     wireless_batteries: cached_batteries.clone(),
                     wireless_alert_settings: wireless.alert_settings(),
                     wireless_backend: cached_wireless_backend.clone(),
+                    now_playing: cached_now_playing.clone(),
+                    audio_output_name: cached_audio_output.clone(),
                 };
 
                 let _ = tx.send(payload);
@@ -307,6 +316,76 @@ fn read_coretemp_shm() -> Option<f32> {
             None
         }
     }
+}
+
+/// Query currently playing media via Windows System Media Transport Controls (Spotify, YouTube, Chrome, etc.)
+fn query_now_playing() -> Option<NowPlayingInfo> {
+    #[derive(serde::Deserialize)]
+    struct RawNp {
+        title: Option<String>,
+        artist: Option<String>,
+        app: Option<String>,
+        playing: Option<bool>,
+    }
+
+    let ps = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+$op = $mgrType::RequestAsync()
+$task = $asTask.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]).Invoke($null, @($op))
+$mgr = $task.GetAwaiter().GetResult()
+$s = $mgr.GetCurrentSession()
+if ($s) {
+    $infoOp = $s.TryGetMediaPropertiesAsync()
+    $infoTask = $asTask.MakeGenericMethod([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]).Invoke($null, @($infoOp))
+    $props = $infoTask.GetAwaiter().GetResult()
+    $pb = $s.GetPlaybackInfo()
+    if ($props.Title) {
+        [PSCustomObject]@{
+            title = $props.Title
+            artist = $props.Artist
+            app = $s.SourceAppUserModelId
+            playing = ($pb.PlaybackStatus -eq 'Playing')
+        } | ConvertTo-Json -Compress
+    }
+}
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return None;
+    }
+    let raw: RawNp = serde_json::from_str(trimmed).ok()?;
+    let title = raw.title.unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let app_raw = raw.app.unwrap_or_default();
+    let app_name = app_raw
+        .split('!')
+        .next()
+        .unwrap_or(&app_raw)
+        .trim_end_matches(".exe")
+        .split('.')
+        .next_back()
+        .unwrap_or("Media")
+        .to_string();
+    Some(NowPlayingInfo {
+        title,
+        artist: raw.artist.unwrap_or_default().trim().to_string(),
+        app_name,
+        is_playing: raw.playing.unwrap_or(false),
+    })
 }
 
 fn query_nvidia_gpu() -> (String, f32, u32, u32, f32, Option<f32>) {

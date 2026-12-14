@@ -49,6 +49,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import dev.onecontroll.phone.net.BatterySamplePoint
 import dev.onecontroll.phone.net.ChargeSessionRecord
 import dev.onecontroll.phone.net.DiskStatItem
+import dev.onecontroll.phone.net.NowPlayingInfo
 import dev.onecontroll.phone.net.OneControllClient
 import dev.onecontroll.phone.net.RemoteAiTracker
 import dev.onecontroll.phone.net.SystemStats
@@ -92,6 +93,7 @@ private data class CustomProgressGoal(
 
 private val DefaultWidgetOrder = listOf(
     "clock",
+    "now_playing",
     "ai_credits",
     "wireless_charges",
     "custom_progress",
@@ -107,6 +109,7 @@ private val DefaultWidgetOrder = listOf(
 
 private fun widgetDisplayName(id: String): String = when (id) {
     "clock" -> "Desk Clock & Uptime"
+    "now_playing" -> "PC Now Playing"
     "ai_credits" -> "AI Credits & Tokens"
     "wireless_charges" -> "Wireless Charges"
     "custom_progress" -> "Progress Trackers"
@@ -255,6 +258,7 @@ fun StatsScreen(
         mutableStateOf(
             mapOf(
                 "clock" to prefs.getBoolean("show_clock", true),
+                "now_playing" to prefs.getBoolean("show_now_playing", true),
                 "ai_credits" to prefs.getBoolean("show_ai_credits", true),
                 "wireless_charges" to prefs.getBoolean("show_wireless_charges", true),
                 "custom_progress" to prefs.getBoolean("show_custom_progress", true),
@@ -290,6 +294,7 @@ fun StatsScreen(
             intervalMs = p.getLong("interval_ms", 1000L)
             visibleMap = mapOf(
                 "clock" to p.getBoolean("show_clock", true),
+                "now_playing" to p.getBoolean("show_now_playing", true),
                 "ai_credits" to p.getBoolean("show_ai_credits", true),
                 "wireless_charges" to p.getBoolean("show_wireless_charges", true),
                 "custom_progress" to p.getBoolean("show_custom_progress", true),
@@ -353,9 +358,7 @@ fun StatsScreen(
         }
     }
 
-    val accentColor = remember(accentId) {
-        StatsAccents.find { it.id == accentId }?.color ?: OneColors.Accent
-    }
+    val accentColor = OneColors.Accent
 
     fun toggleWidget(id: String) {
         val next = !(visibleMap[id] ?: true)
@@ -436,6 +439,8 @@ fun StatsScreen(
             remoteAiTrackers = remoteAiTrackers,
             aiTrackers = aiTrackers,
             progressGoals = progressGoals,
+            onMediaAction = { client.mediaControl(it) },
+            onSwitchAudioOutput = { client.switchAudioOutput() },
             onExitFullscreen = { onToggleFullscreen(false) }
         )
         return
@@ -476,15 +481,24 @@ fun StatsScreen(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Quick view-style toggle (Bars <-> Rings); full customization lives in Settings
                 FilledTonalIconButton(
-                    onClick = { showCustomizeSheet = true },
+                    onClick = {
+                        val next = !useRingStyle
+                        useRingStyle = next
+                        prefs.edit().putBoolean("use_ring_style", next).apply()
+                    },
                     modifier = Modifier.size(44.dp),
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = OneColors.SurfaceHigh,
                         contentColor = accentColor
                     )
                 ) {
-                    Icon(Icons.Outlined.Tune, contentDescription = "Customize Stats", modifier = Modifier.size(20.dp))
+                    Icon(
+                        if (useRingStyle) Icons.Outlined.ViewAgenda else Icons.Outlined.DonutLarge,
+                        contentDescription = "Toggle Bars / Rings",
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
                 Button(
                     onClick = { onToggleFullscreen(true) },
@@ -575,6 +589,13 @@ fun StatsScreen(
                     connectedSinceMs = connectedSinceMs,
                     accent = accentColor,
                     compact = compactMode
+                )
+                "now_playing" -> NowPlayingCard(
+                    nowPlaying = stats.nowPlaying,
+                    connected = connected,
+                    accent = accentColor,
+                    compact = compactMode,
+                    onMediaAction = { client.mediaControl(it) }
                 )
                 "ai_credits" -> AiCreditsCard(
                     remoteTrackers = remoteAiTrackers,
@@ -1954,6 +1975,109 @@ private fun TempBadge(label: String, tempC: Float?, accent: Color, modifier: Mod
 private data class PieMetric(val label: String, val percent: Float, val sublabel: String)
 
 @Composable
+private fun NowPlayingCard(
+    nowPlaying: NowPlayingInfo?,
+    connected: Boolean,
+    accent: Color,
+    compact: Boolean,
+    onMediaAction: (String) -> Unit,
+) {
+    TonalCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 36.dp else 42.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.14f))
+                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.MusicNote,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = nowPlaying?.title ?: if (connected) "Nothing playing on PC" else "PC Now Playing",
+                        fontSize = if (compact) 13.sp else 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (nowPlaying != null) OneColors.TextPrimary else OneColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (nowPlaying != null && nowPlaying.appName.isNotBlank()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = OneColors.SurfaceHigh,
+                            border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                        ) {
+                            Text(
+                                text = nowPlaying.appName,
+                                fontSize = 9.5.sp,
+                                color = OneColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                if (nowPlaying != null && nowPlaying.artist.isNotBlank()) {
+                    Text(
+                        text = nowPlaying.artist,
+                        fontSize = 11.5.sp,
+                        color = OneColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (connected) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = { onMediaAction("prev") }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Outlined.SkipPrevious, contentDescription = "Previous", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    FilledTonalIconButton(
+                        onClick = { onMediaAction("play_pause") },
+                        modifier = Modifier.size(36.dp),
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = accent.copy(alpha = 0.18f),
+                            contentColor = accent
+                        )
+                    ) {
+                        Icon(
+                            if (nowPlaying?.isPlaying == true) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                            contentDescription = "Play/Pause",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = { onMediaAction("next") }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LandscapeDockView(
     stats: SystemStats,
     activeDisk: DiskStatItem?,
@@ -1964,10 +2088,18 @@ private fun LandscapeDockView(
     remoteAiTrackers: List<RemoteAiTracker>,
     aiTrackers: List<AiCreditTracker>,
     progressGoals: List<CustomProgressGoal>,
+    onMediaAction: (String) -> Unit,
+    onSwitchAudioOutput: () -> Unit,
     onExitFullscreen: () -> Unit,
 ) {
     val timeStr = remember(nowMs / 1000L) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowMs))
+    }
+    val secStr = remember(nowMs / 1000L) {
+        SimpleDateFormat(":ss", Locale.getDefault()).format(Date(nowMs))
+    }
+    val dateStr = remember(nowMs / 60000L) {
+        SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date(nowMs))
     }
     val uptimeStr = remember(stats.uptimeSecs) {
         val hrs = stats.uptimeSecs / 3600L
@@ -1990,7 +2122,7 @@ private fun LandscapeDockView(
     }
 
     val visibleWireless = remember(stats.wirelessBatteries) {
-        stats.wirelessBatteries.filter { !it.hidden && it.connected }.take(3)
+        stats.wirelessBatteries.filter { !it.hidden && it.connected }.take(4)
     }
 
     val dockBars = buildList {
@@ -2022,14 +2154,16 @@ private fun LandscapeDockView(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Zone 1: Top Telemetry Bar (Clock + Temps + Network + Wireless Device Pills + Exit)
+        // Top Utility Bar: Status + Network + Temps + Quick Audio Switch + Exit
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left: Live dot + Clock + Uptime
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .size(8.dp)
@@ -2037,23 +2171,14 @@ private fun LandscapeDockView(
                         .background(if (connected) OneColors.Success else OneColors.Warning)
                 )
                 Text(
-                    text = if (visibleMap["clock"] == true) timeStr else "Dock",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = if (connected) "LIVE · $uptimeStr" else "OFFLINE",
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = OneColors.TextPrimary
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (connected) OneColors.Success else OneColors.Warning
                 )
-                if (connected && stats.uptimeSecs > 0) {
-                    Text(
-                        text = uptimeStr,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = OneColors.TextMuted
-                    )
-                }
             }
 
-            // Center: Horizontally scrollable live pills (Network, Temps, Wireless Devices)
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -2069,11 +2194,11 @@ private fun LandscapeDockView(
                     ) {
                         Text(
                             text = "↓ ${formatSpeed(stats.netDownKbps)}  ↑ ${formatSpeed(stats.netUpKbps)}",
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                             color = accent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -2089,135 +2214,313 @@ private fun LandscapeDockView(
                         }.joinToString(" · ")
                         Text(
                             text = tempText,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             color = OneColors.TextSecondary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
-                if (visibleMap["wireless_charges"] == true) {
-                    visibleWireless.forEach { dev ->
-                        val dColor = resolveDeviceColor(dev, true, accent)
-                        Surface(
-                            shape = CircleShape,
-                            color = OneColors.Surface,
-                            border = BorderStroke(1.dp, dColor.copy(alpha = 0.4f))
+                if (connected) {
+                    Surface(
+                        onClick = onSwitchAudioOutput,
+                        shape = CircleShape,
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(
-                                    imageVector = wirelessDeviceIcon(dev.kind),
-                                    contentDescription = null,
-                                    tint = dColor,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = "${dev.name.take(10)} ${dev.percent}%",
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = OneColors.TextPrimary,
-                                    maxLines = 1
-                                )
-                            }
+                            Icon(Icons.Outlined.Headphones, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = stats.audioOutputName.ifBlank { "Switch Audio" }.take(18),
+                                fontSize = 11.sp,
+                                color = OneColors.TextSecondary,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
             }
 
-            // Right: Exit button
             FilledTonalButton(
                 onClick = onExitFullscreen,
                 shape = CircleShape,
-                modifier = Modifier.height(34.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(32.dp),
+                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = OneColors.SurfaceHigh,
                     contentColor = OneColors.TextPrimary
                 )
             ) {
-                Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(15.dp))
+                Icon(Icons.Outlined.FullscreenExit, contentDescription = null, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Exit", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("Exit", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        // Zone 2: Adaptive Vitals Ring Strip (BoxWithConstraints guarantees zero clipping on any landscape phone)
-        if (allPies.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        // Main Asymmetric Split Dashboard: Left Companion Rail (Clock + Now Playing + Wireless) | Right Telemetry Canvas
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // LEFT RAIL (32% width)
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
+                    .weight(0.33f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                allPies.forEach { item ->
-                    DockAdaptiveRingTile(
-                        metric = item,
-                        accent = accent,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                }
-            }
-        }
-
-        // Zone 3: Compact Bottom Live Progress Strip (AI Credits & Goals, zero text collision)
-        if (dockBars.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                dockBars.forEach { (label, valText, pctPair) ->
-                    val (pct, color) = pctPair
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(OneColors.Surface)
-                            .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 11.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                // Hero Clock Card
+                if (visibleMap["clock"] == true) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                Text(
+                                    text = timeStr,
+                                    fontSize = 34.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = OneColors.TextPrimary,
+                                    lineHeight = 36.sp
+                                )
+                                Text(
+                                    text = secStr,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = accent,
+                                    modifier = Modifier.padding(bottom = 3.dp, start = 2.dp)
+                                )
+                            }
                             Text(
-                                text = label,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = OneColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = valText,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = color
+                                text = dateStr,
+                                fontSize = 12.sp,
+                                color = OneColors.TextSecondary
                             )
                         }
-                        LinearProgressIndicator(
-                            progress = { (pct / 100f).coerceIn(0f, 1f) },
+                    }
+                }
+
+                // Now Playing Mini-Deck
+                if (visibleMap["now_playing"] != false) {
+                    val np = stats.nowPlaying
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, if (np != null) accent.copy(alpha = 0.35f) else OneColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Outlined.MusicNote, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = np?.appName?.ifBlank { "Now Playing" } ?: "Media",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = accent,
+                                    maxLines = 1
+                                )
+                            }
+                            Text(
+                                text = np?.title ?: "Nothing playing",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (np != null) OneColors.TextPrimary else OneColors.TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (np != null && np.artist.isNotBlank()) {
+                                Text(
+                                    text = np.artist,
+                                    fontSize = 11.sp,
+                                    color = OneColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (connected) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = { onMediaAction("prev") }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Outlined.SkipPrevious, contentDescription = "Prev", tint = OneColors.TextSecondary, modifier = Modifier.size(17.dp))
+                                    }
+                                    FilledTonalIconButton(
+                                        onClick = { onMediaAction("play_pause") },
+                                        modifier = Modifier.size(32.dp),
+                                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                            containerColor = accent.copy(alpha = 0.18f),
+                                            contentColor = accent
+                                        )
+                                    ) {
+                                        Icon(
+                                            if (np?.isPlaying == true) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                            contentDescription = "Play/Pause",
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { onMediaAction("next") }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Outlined.SkipNext, contentDescription = "Next", tint = OneColors.TextSecondary, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Wireless Devices Compact List
+                if (visibleMap["wireless_charges"] == true && visibleWireless.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = OneColors.Surface,
+                        border = BorderStroke(1.dp, OneColors.BorderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(CircleShape),
-                            color = color,
-                            trackColor = OneColors.Canvas,
-                            strokeCap = StrokeCap.Round,
-                            gapSize = 0.dp,
-                            drawStopIndicator = {}
-                        )
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            visibleWireless.forEach { dev ->
+                                val dColor = resolveDeviceColor(dev, true, accent)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(wirelessDeviceIcon(dev.kind), contentDescription = null, tint = dColor, modifier = Modifier.size(14.dp))
+                                        Text(
+                                            text = dev.name,
+                                            fontSize = 11.5.sp,
+                                            color = OneColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = "${dev.percent}%",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = dColor
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+
+            // RIGHT MAIN CANVAS (67% width): Adaptive Vitals Rings + AI/Progress Bottom Strip
+            Column(
+                modifier = Modifier
+                    .weight(0.67f)
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (allPies.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        allPies.forEach { item ->
+                            DockAdaptiveRingTile(
+                                metric = item,
+                                accent = accent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                        }
+                    }
+                }
+
+                if (dockBars.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        dockBars.forEach { (label, valText, pctPair) ->
+                            val (pct, color) = pctPair
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(OneColors.Surface)
+                                    .border(1.dp, OneColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = OneColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = valText,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = color
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { (pct / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(CircleShape),
+                                    color = color,
+                                    trackColor = OneColors.Canvas,
+                                    strokeCap = StrokeCap.Round,
+                                    gapSize = 0.dp,
+                                    drawStopIndicator = {}
+                                )
+                            }
+                        }
                     }
                 }
             }

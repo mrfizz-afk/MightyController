@@ -1563,6 +1563,40 @@ fn handle_client_message(
             state.stats.trigger_wireless_refresh();
             None
         }
+        ClientMessage::MediaControl { action } => {
+            let key = match action.as_str() {
+                "next" => "media_next",
+                "prev" => "media_prev",
+                _ => "media_play_pause",
+            };
+            if let Some(ctrl) = input_ctrl.as_mut() {
+                let _ = ctrl.press_key(key);
+            }
+            None
+        }
+        ClientMessage::SwitchAudioOutput => {
+            let name = audio_vol::cycle_windows_audio_output()
+                .unwrap_or_else(|_| audio_vol::get_default_output_name());
+            state.log_activity("Audio", format!("Switched playback output: {}", name));
+            Some(ServerMessage::AudioOutputChanged { name })
+        }
+        ClientMessage::SyncTheme {
+            theme_id,
+            accent_id,
+            is_light,
+        } => {
+            {
+                let mut cfg = state.config.lock().unwrap();
+                if cfg.sync_theme {
+                    cfg.theme_id = theme_id;
+                    cfg.accent_id = accent_id;
+                    cfg.is_light = is_light;
+                    let _ = cfg.save();
+                }
+            }
+            (state.ui_notify)();
+            None
+        }
     }
 }
 

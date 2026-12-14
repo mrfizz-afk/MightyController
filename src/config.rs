@@ -73,6 +73,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_theme_id() -> String {
+    "graphite".into()
+}
+
+fn default_accent_id() -> String {
+    "teal".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub port: u16,
@@ -85,6 +93,14 @@ pub struct AppConfig {
     pub commands: Vec<SavedCommand>,
     #[serde(default)]
     pub ai_trackers: Vec<AiTrackerConfig>,
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
+    #[serde(default = "default_accent_id")]
+    pub accent_id: String,
+    #[serde(default)]
+    pub is_light: bool,
+    #[serde(default)]
+    pub sync_theme: bool,
 }
 
 impl AppConfig {
@@ -174,6 +190,10 @@ impl AppConfig {
             trusted_devices: Vec::new(),
             commands: Self::default_commands(),
             ai_trackers: Vec::new(),
+            theme_id: default_theme_id(),
+            accent_id: default_accent_id(),
+            is_light: false,
+            sync_theme: false,
         };
         let _ = fs::create_dir_all(&cfg.download_dir);
         let _ = cfg.save();

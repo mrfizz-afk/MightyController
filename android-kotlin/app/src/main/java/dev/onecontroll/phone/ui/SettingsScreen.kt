@@ -29,6 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.onecontroll.phone.net.OneControllClient
+import dev.onecontroll.phone.theme.AppAccentPresets
+import dev.onecontroll.phone.theme.AppThemePresets
 import dev.onecontroll.phone.theme.OneColors
 
 data class DpiPreset(val dpi: Int, val label: String, val scale: Float)
@@ -53,6 +55,7 @@ private val SettingsAccentPresets = listOf(
 
 private val SettingsWidgetMeta = listOf(
     "clock" to ("Desk Clock & Uptime" to "show_clock"),
+    "now_playing" to ("PC Now Playing" to "show_now_playing"),
     "ai_credits" to ("AI Credits & Tokens" to "show_ai_credits"),
     "wireless_charges" to ("Wireless Devices" to "show_wireless_charges"),
     "custom_progress" to ("Progress Trackers" to "show_custom_progress"),
@@ -80,7 +83,17 @@ fun SettingsScreen(
     val desktop2 by client.desktop2State.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Touchpad", "Stats", "Wireless", "Screen", "General")
+    val tabs = listOf("Appearance", "Touchpad", "Stats", "Wireless", "Screen", "General")
+
+    // Theme & Appearance prefs
+    var syncTheme by remember { mutableStateOf(appPrefs.getBoolean("sync_theme_to_pc", false)) }
+    fun applyAppearance(t: String, a: String, l: Boolean) {
+        OneColors.saveAndApply(context, t, a, l)
+        statsPrefs.edit().putString("accent_id", a).apply()
+        if (syncTheme && connected) {
+            client.syncTheme(t, a, l)
+        }
+    }
 
     // Touchpad prefs
     var dpi by remember { mutableIntStateOf(appPrefs.getInt("trackpad_dpi", 1200)) }
@@ -166,8 +179,127 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             when (selectedTab) {
-                // 0: TOUCHPAD
+                // 0: APPEARANCE & THEMES
                 0 -> {
+                    TonalCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Theme & Light Mode", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                                Text("Applies across every tab and Dock", fontSize = 11.5.sp, color = OneColors.TextMuted)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(if (OneColors.isLight) "Light" else "Dark", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = OneColors.Accent)
+                                Switch(
+                                    checked = OneColors.isLight,
+                                    onCheckedChange = { light ->
+                                        val nextTheme = if (light && OneColors.themeId != "daylight" && OneColors.themeId != "paper") {
+                                            "daylight"
+                                        } else if (!light && (OneColors.themeId == "daylight" || OneColors.themeId == "paper")) {
+                                            "graphite"
+                                        } else OneColors.themeId
+                                        applyAppearance(nextTheme, OneColors.accentId, light)
+                                    }
+                                )
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AppThemePresets.chunked(2).forEach { pair ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    pair.forEach { preset ->
+                                        val active = OneColors.themeId == preset.id
+                                        Surface(
+                                            onClick = { applyAppearance(preset.id, OneColors.accentId, preset.isLight) },
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (active) OneColors.AccentContainer else OneColors.Canvas,
+                                            border = BorderStroke(if (active) 1.5.dp else 1.dp, if (active) OneColors.Accent else OneColors.BorderSubtle),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(30.dp)
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(preset.previewBg)
+                                                        .border(1.dp, OneColors.BorderStrong, RoundedCornerShape(8.dp)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(16.dp, 12.dp)
+                                                            .clip(RoundedCornerShape(3.dp))
+                                                            .background(preset.previewCard)
+                                                    )
+                                                }
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(preset.label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary, maxLines = 1)
+                                                    Text(preset.subtitle, fontSize = 10.5.sp, color = OneColors.TextMuted, maxLines = 1)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    TonalCard {
+                        Text("Accent Color", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AppAccentPresets.chunked(3).forEach { row ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    row.forEach { acc ->
+                                        val active = OneColors.accentId == acc.id
+                                        val col = if (OneColors.isLight) acc.lightColor else acc.darkColor
+                                        Surface(
+                                            onClick = {
+                                                accentId = acc.id
+                                                applyAppearance(OneColors.themeId, acc.id, OneColors.isLight)
+                                            },
+                                            shape = CircleShape,
+                                            color = if (active) OneColors.SurfaceHigh else OneColors.Canvas,
+                                            border = BorderStroke(if (active) 1.5.dp else 1.dp, if (active) col else OneColors.BorderSubtle),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                            ) {
+                                                Box(Modifier.size(12.dp).clip(CircleShape).background(col))
+                                                Text(acc.label, fontSize = 12.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, color = OneColors.TextPrimary, maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = OneColors.BorderSubtle)
+                        SettingsToggleRow(
+                            "Sync theme with PC",
+                            "Automatically mirror theme preset, Light/Dark mode & accent between phone and PC",
+                            syncTheme
+                        ) { enabled ->
+                            syncTheme = enabled
+                            appPrefs.edit().putBoolean("sync_theme_to_pc", enabled).apply()
+                            if (enabled && connected) {
+                                client.syncTheme(OneColors.themeId, OneColors.accentId, OneColors.isLight)
+                            }
+                        }
+                    }
+                }
+
+                // 1: TOUCHPAD
+                1 -> {
                     TonalCard {
                         Text("Pointer Sensitivity (DPI)", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         Text("Density-calibrated across phone screens with sub-pixel precision.", fontSize = 12.sp, color = OneColors.TextMuted)
@@ -237,8 +369,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 1: STATS
-                1 -> {
+                // 2: STATS
+                2 -> {
                     TonalCard {
                         Text("Accent Color", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         Row(
@@ -329,8 +461,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2: WIRELESS
-                2 -> {
+                // 3: WIRELESS
+                3 -> {
                     TonalCard {
                         Text("Wireless Devices Display", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -393,8 +525,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 3: SCREEN & DESKTOP 2
-                3 -> {
+                // 4: SCREEN & DESKTOP 2
+                4 -> {
                     TonalCard {
                         Text("Screen Stream Defaults", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         Text("Target FPS", fontSize = 12.5.sp, color = OneColors.TextSecondary)
@@ -435,8 +567,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4: GENERAL & PERMISSIONS
-                4 -> {
+                // 5: GENERAL & PERMISSIONS
+                5 -> {
                     TonalCard {
                         Text("Android Permissions", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = OneColors.TextPrimary)
                         val hasFiles = client.hasAllFilesAccess()

@@ -57,6 +57,7 @@ enum class PhoneTab(val label: String) {
     Clipboard("Clipboard & Alerts"),
     Files("Files"),
     Commands("Commands"),
+    MacroPad("Macro Pad"),
     Connect("Connect"),
     Settings("Settings"),
 }
@@ -101,6 +102,19 @@ fun OneControllApp() {
         client.clipboardFromPc.collect { clipText ->
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("OneControll", clipText))
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        client.themeSyncEvents.collect { (t, a, l) ->
+            val appPrefs = context.getSharedPreferences("onecontroll_prefs", Context.MODE_PRIVATE)
+            if (appPrefs.getBoolean("sync_theme_to_pc", false)) {
+                dev.onecontroll.phone.theme.OneColors.saveAndApply(context, t, a, l)
+                context.getSharedPreferences("onecontroll_stats_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("accent_id", a)
+                    .apply()
+            }
         }
     }
 
@@ -290,6 +304,18 @@ fun OneControllApp() {
                         shape = RoundedCornerShape(12.dp)
                     )
                     NavigationDrawerItem(
+                        label = { Text("Macro Pad", fontWeight = FontWeight.Medium) },
+                        selected = activeTab == PhoneTab.MacroPad,
+                        onClick = {
+                            activeTab = PhoneTab.MacroPad
+                            if (connected) client.requestCommands()
+                            scope.launch { drawerState.close() }
+                        },
+                        icon = { Icon(Icons.Outlined.GridView, contentDescription = null) },
+                        colors = drawerColors,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    NavigationDrawerItem(
                         label = { Text("Connect & Devices", fontWeight = FontWeight.Medium) },
                         selected = activeTab == PhoneTab.Connect,
                         onClick = {
@@ -357,6 +383,7 @@ fun OneControllApp() {
                                 PhoneTab.Clipboard -> "Clipboard & Alerts"
                                 PhoneTab.Files -> "File Share"
                                 PhoneTab.Commands -> "PC Commands"
+                                PhoneTab.MacroPad -> "Macro Pad"
                                 PhoneTab.Connect -> "Connect"
                                 PhoneTab.Settings -> "Settings"
                                 else -> "OneControll"
@@ -468,6 +495,7 @@ fun OneControllApp() {
                     PhoneTab.Clipboard -> ClipboardAndAlertsScreen(client)
                     PhoneTab.Files -> FilesScreen(client)
                     PhoneTab.Commands -> CommandsScreen(client)
+                    PhoneTab.MacroPad -> MacroPadScreen(client)
                     PhoneTab.Settings -> SettingsScreen(client = client, onClose = { activeTab = previousTab })
                 }
             }
@@ -751,7 +779,7 @@ fun TouchpadScreen(client: OneControllClient) {
     var tapClick by remember { mutableStateOf(appPrefs.getBoolean("trackpad_tap_click", true)) }
     var naturalScroll by remember { mutableStateOf(appPrefs.getBoolean("trackpad_natural_scroll", false)) }
     var scrollSpeed by remember { mutableFloatStateOf(appPrefs.getFloat("trackpad_scroll_speed", 1.0f)) }
-    var showSensitivityMenu by remember { mutableStateOf(false) }
+    val audioOutputName by client.audioOutputName.collectAsState()
 
     DisposableEffect(appPrefs) {
         val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ ->
@@ -962,65 +990,6 @@ fun TouchpadScreen(client: OneControllClient) {
             ) { Text("Right", fontWeight = FontWeight.SemiBold) }
         }
 
-        // Sensitivity (DPI) Dropdown — placed right below mouse buttons
-        Box(modifier = Modifier.fillMaxWidth()) {
-            Surface(
-                onClick = { showSensitivityMenu = true },
-                shape = RoundedCornerShape(12.dp),
-                color = OneColors.Surface,
-                border = BorderStroke(1.dp, OneColors.BorderSubtle),
-                modifier = Modifier.fillMaxWidth().height(44.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Outlined.Speed, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(18.dp))
-                        Text("Sensitivity", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = OneColors.TextPrimary)
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            activeDpiPreset.label,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = OneColors.Accent
-                        )
-                        Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = OneColors.TextSecondary, modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
-            DropdownMenu(
-                expanded = showSensitivityMenu,
-                onDismissRequest = { showSensitivityMenu = false },
-                modifier = Modifier.background(OneColors.SurfaceHigh)
-            ) {
-                TrackpadDpiPresets.forEach { preset ->
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    preset.label,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (preset.dpi == selectedDpi) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (preset.dpi == selectedDpi) OneColors.Accent else OneColors.TextPrimary
-                                )
-                            }
-                        },
-                        onClick = {
-                            selectedDpi = preset.dpi
-                            appPrefs.edit().putInt("trackpad_dpi", preset.dpi).apply()
-                            showSensitivityMenu = false
-                        }
-                    )
-                }
-            }
-        }
-
         // Separate Dropdown Toggles for Keyboard and Volume & Media (48dp touch targets)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Surface(
@@ -1169,6 +1138,13 @@ fun TouchpadScreen(client: OneControllClient) {
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { client.switchAudioOutput() },
+                            enabled = connected,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Icon(Icons.Outlined.Headphones, contentDescription = "Switch Audio Output", tint = OneColors.Accent, modifier = Modifier.size(20.dp))
+                        }
                         IconButton(
                             onClick = { client.requestClipboard() },
                             enabled = connected,

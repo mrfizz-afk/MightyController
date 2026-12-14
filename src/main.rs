@@ -71,6 +71,15 @@ fn sync_ui(ui: &AppWindow, state: &Arc<HostState>) {
     ui.set_allow_keyboard(cfg.permissions.allow_keyboard);
     ui.set_allow_clipboard(cfg.permissions.allow_clipboard);
 
+    ui.set_theme_id(SharedString::from(cfg.theme_id.as_str()));
+    ui.set_accent_id(SharedString::from(cfg.accent_id.as_str()));
+    ui.set_is_light(cfg.is_light);
+    ui.set_sync_theme(cfg.sync_theme);
+    let theme_global = ui.global::<Theme>();
+    theme_global.set_theme_id(SharedString::from(cfg.theme_id.as_str()));
+    theme_global.set_accent_id(SharedString::from(cfg.accent_id.as_str()));
+    theme_global.set_is_light(cfg.is_light);
+
     ui.set_screen_share_active(state.screen.active.load(Ordering::Relaxed));
     ui.set_screen_fps(state.screen.fps.load(Ordering::Relaxed) as i32);
     ui.set_screen_quality(state.screen.quality.load(Ordering::Relaxed) as i32);
@@ -816,6 +825,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         let m = mirror.clone();
         ui.on_launch_scrcpy(move || {
             m.launch_scrcpy();
+        });
+    }
+
+    // ── Theme & Settings callbacks ──
+    {
+        let st = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_set_theme(move |theme_id, accent_id, is_light| {
+            let should_sync = {
+                let mut cfg = st.config.lock().unwrap();
+                cfg.theme_id = theme_id.to_string();
+                cfg.accent_id = accent_id.to_string();
+                cfg.is_light = is_light;
+                let _ = cfg.save();
+                cfg.sync_theme
+            };
+            if should_sync {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::ThemeSync {
+                    theme_id: theme_id.to_string(),
+                    accent_id: accent_id.to_string(),
+                    is_light,
+                });
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_set_sync_theme(move |sync| {
+            let (t, a, l) = {
+                let mut cfg = st.config.lock().unwrap();
+                cfg.sync_theme = sync;
+                let _ = cfg.save();
+                (cfg.theme_id.clone(), cfg.accent_id.clone(), cfg.is_light)
+            };
+            if sync {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::ThemeSync {
+                    theme_id: t,
+                    accent_id: a,
+                    is_light: l,
+                });
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_ui(&ui, &st);
+            }
         });
     }
     {

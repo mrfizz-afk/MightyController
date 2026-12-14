@@ -1,0 +1,382 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { SurfacePanel, ActionButton, ToggleSwitch, SectionHeader } from "../components.slint";
+
+component ThemeCard inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle;
+    in property <color> preview-bg;
+    in property <color> preview-card;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 74px;
+    border-radius: Theme.radius-md;
+    background: root.selected ? Theme.accent-muted : (ta.has-hover ? Theme.bg-hover : Theme.bg-canvas);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected ? Theme.accent : Theme.border-subtle;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 8px;
+            background: root.preview-bg;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            y: (parent.height - self.height) / 2;
+
+            Rectangle {
+                width: 22px;
+                height: 16px;
+                x: 11px;
+                y: 14px;
+                border-radius: 4px;
+                background: root.preview-card;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.label;
+                color: Theme.text-primary;
+                font-size: Theme.font-sm;
+                font-weight: 600;
+            }
+            Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: Theme.font-xs;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component AccentSwatch inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch-color;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: Theme.radius-pill;
+    background: root.selected ? Theme.bg-elevated : (ta.has-hover ? Theme.bg-hover : Theme.bg-canvas);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected ? root.swatch-color : Theme.border-subtle;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            y: (parent.height - self.height) / 2;
+            background: root.swatch-color;
+        }
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: Theme.font-xs;
+            font-weight: root.selected ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SettingsView inherits ScrollView {
+    in property <string> theme-id: "graphite";
+    in property <string> accent-id: "teal";
+    in property <bool> is-light: false;
+    in property <bool> sync-theme: false;
+    in property <string> lan-address: "127.0.0.1:7878";
+    in property <string> download-dir: "";
+    in-out property <bool> allow-mouse: true;
+    in-out property <bool> allow-keyboard: true;
+    in-out property <bool> allow-clipboard: true;
+
+    callback set-theme(string, string, bool);
+    callback set-sync-theme(bool);
+    callback permissions-changed();
+    callback open-download-folder();
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-lg;
+        alignment: start;
+
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "PC Settings";
+                color: Theme.text-primary;
+                font-size: Theme.font-xl;
+                font-weight: 600;
+            }
+            Text {
+                text: "Customize desktop appearance, light/dark mode, accent color, theme sync, and remote permissions.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+            }
+        }
+
+        // Appearance & Themes
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    SectionHeader {
+                        title: "Appearance & Themes";
+                        subtitle: "Pick a surface theme, toggle Light Mode, or choose an accent color.";
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        Text {
+                            text: "Light Mode";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked: root.is-light || root.theme-id == "daylight" || root.theme-id == "paper";
+                                toggled(v) => {
+                                    if (v && root.theme-id != "daylight" && root.theme-id != "paper") {
+                                        root.set-theme("daylight", root.accent-id, true);
+                                    } else if (!v && (root.theme-id == "daylight" || root.theme-id == "paper")) {
+                                        root.set-theme("graphite", root.accent-id, false);
+                                    } else {
+                                        root.set-theme(root.theme-id, root.accent-id, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 6 Theme Presets (2 rows x 3 columns)
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    ThemeCard {
+                        label: "Graphite";
+                        subtitle: "Matte dark desk";
+                        preview-bg: #0E1116;
+                        preview-card: #161B24;
+                        selected: root.theme-id == "graphite" && !root.is-light;
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("graphite", root.accent-id, false); }
+                    }
+                    ThemeCard {
+                        label: "Midnight AMOLED";
+                        subtitle: "Pure pitch black";
+                        preview-bg: #000000;
+                        preview-card: #0C0F14;
+                        selected: root.theme-id == "amoled" && !root.is-light;
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("amoled", root.accent-id, false); }
+                    }
+                    ThemeCard {
+                        label: "Slate";
+                        subtitle: "Cool deep navy";
+                        preview-bg: #0F172A;
+                        preview-card: #1B273D;
+                        selected: root.theme-id == "slate" && !root.is-light;
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("slate", root.accent-id, false); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    ThemeCard {
+                        label: "Nord";
+                        subtitle: "Arctic frost dark";
+                        preview-bg: #242933;
+                        preview-card: #2E3440;
+                        selected: root.theme-id == "nord" && !root.is-light;
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("nord", root.accent-id, false); }
+                    }
+                    ThemeCard {
+                        label: "Daylight Light";
+                        subtitle: "Crisp bright studio";
+                        preview-bg: #F4F6FA;
+                        preview-card: #FFFFFF;
+                        selected: root.theme-id == "daylight" || (root.is-light && root.theme-id != "paper");
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("daylight", root.accent-id, true); }
+                    }
+                    ThemeCard {
+                        label: "Warm Paper";
+                        subtitle: "Soft cream daylight";
+                        preview-bg: #F6F3EC;
+                        preview-card: #FFFDF9;
+                        selected: root.theme-id == "paper";
+                        horizontal-stretch: 1;
+                        clicked => { root.set-theme("paper", root.accent-id, true); }
+                    }
+                }
+
+                // Accent colors
+                Text {
+                    text: "Accent Color";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    AccentSwatch { label: "Teal"; swatch-color: #2DD4BF; selected: root.accent-id == "teal"; clicked => { root.set-theme(root.theme-id, "teal", root.is-light); } }
+                    AccentSwatch { label: "Cyan"; swatch-color: #38BDF8; selected: root.accent-id == "cyan"; clicked => { root.set-theme(root.theme-id, "cyan", root.is-light); } }
+                    AccentSwatch { label: "Blue"; swatch-color: #60A5FA; selected: root.accent-id == "blue"; clicked => { root.set-theme(root.theme-id, "blue", root.is-light); } }
+                    AccentSwatch { label: "Indigo"; swatch-color: #818CF8; selected: root.accent-id == "indigo"; clicked => { root.set-theme(root.theme-id, "indigo", root.is-light); } }
+                    AccentSwatch { label: "Violet"; swatch-color: #A78BFA; selected: root.accent-id == "violet"; clicked => { root.set-theme(root.theme-id, "violet", root.is-light); } }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    AccentSwatch { label: "Rose"; swatch-color: #FB7185; selected: root.accent-id == "rose"; clicked => { root.set-theme(root.theme-id, "rose", root.is-light); } }
+                    AccentSwatch { label: "Amber"; swatch-color: #F59E0B; selected: root.accent-id == "amber"; clicked => { root.set-theme(root.theme-id, "amber", root.is-light); } }
+                    AccentSwatch { label: "Emerald"; swatch-color: #34D399; selected: root.accent-id == "emerald"; clicked => { root.set-theme(root.theme-id, "emerald", root.is-light); } }
+                    AccentSwatch { label: "Coral"; swatch-color: #FB923C; selected: root.accent-id == "coral"; clicked => { root.set-theme(root.theme-id, "coral", root.is-light); } }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Sync Theme with Phone"; color: Theme.text-primary; font-size: Theme.font-base; font-weight: 500; }
+                        Text { text: "Mirror theme preset, Light/Dark mode, and accent color between PC and Android."; color: Theme.text-muted; font-size: Theme.font-xs; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked: root.sync-theme;
+                            toggled(v) => { root.set-sync-theme(v); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Permissions & Host Paths
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Permissions & Host Storage";
+                    subtitle: "Control what paired devices can access on this PC.";
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Allow remote mouse control"; color: Theme.text-primary; font-size: Theme.font-base; font-weight: 500; }
+                        Text { text: "Cursor movement, clicks, and scrolling from phone."; color: Theme.text-muted; font-size: Theme.font-xs; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked <=> root.allow-mouse;
+                            toggled => { root.permissions-changed(); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Allow remote keyboard typing"; color: Theme.text-primary; font-size: Theme.font-base; font-weight: 500; }
+                        Text { text: "Text entry and shortcut keys sent from phone."; color: Theme.text-muted; font-size: Theme.font-xs; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked <=> root.allow-keyboard;
+                            toggled => { root.permissions-changed(); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Allow bidirectional clipboard sync"; color: Theme.text-primary; font-size: Theme.font-base; font-weight: 500; }
+                        Text { text: "Sync text & images between Windows and Android clipboards."; color: Theme.text-muted; font-size: Theme.font-xs; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked <=> root.allow-clipboard;
+                            toggled => { root.permissions-changed(); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-md;
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Downloads & Screenshots folder"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                        Text { text: root.download-dir; color: Theme.text-muted; font-size: Theme.font-xs; font-family: "Consolas"; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: "Open Folder";
+                            variant: "secondary";
+                            clicked => { root.open-download-folder(); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "Host endpoint"; color: Theme.text-secondary; font-size: Theme.font-xs; }
+                    Text { text: root.lan-address; color: Theme.accent; font-size: Theme.font-xs; font-family: "Consolas"; }
+                }
+            }
+        }
+    }
+}
