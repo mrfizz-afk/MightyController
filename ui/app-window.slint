@@ -124,6 +124,8 @@ export component AppWindow inherits Window {
     in property <bool> mirror-fast-touch: false;
     in property <[string]> mirror-adb-devices: [];
     in-out property <bool> mirror-fullscreen: false;
+    in property <bool> gamepad-driver-installed: false;
+    in property <string> gamepad-status: "Checking ViGEmBus driver...";
 
     // Theme & Settings state
     in-out property <string> theme-id: "graphite";
@@ -188,6 +190,8 @@ export component AppWindow inherits Window {
     callback launch-scrcpy();
     callback set-theme(string, string, bool);
     callback set-sync-theme(bool);
+    callback install-gamepad-driver();
+    callback check-gamepad-driver();
 
     HorizontalLayout {
         // Left navigation rail
@@ -520,6 +524,10 @@ export component AppWindow inherits Window {
                 set-sync-theme(s) => { root.set-sync-theme(s); }
                 permissions-changed => { root.permissions-changed(); }
                 open-download-folder => { root.open-download-folder(); }
+                gamepad-driver-installed: root.gamepad-driver-installed;
+                gamepad-status: root.gamepad-status;
+                install-gamepad-driver => { root.install-gamepad-driver(); }
+                check-gamepad-driver => { root.check-gamepad-driver(); }
             }
         }
     }

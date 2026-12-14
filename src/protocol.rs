@@ -12,6 +12,8 @@ pub const BIN_SCREEN_JPEG: u8 = 0x01;
 pub const BIN_CAMERA_JPEG: u8 = 0x02;
 pub const BIN_MIC_PCM16: u8 = 0x03;
 pub const BIN_PHONE_SCREEN_JPEG: u8 = 0x04;
+pub const BIN_GAMEPAD_STATE: u8 = 0x05;
+pub const BIN_GAMEPAD_RUMBLE: u8 = 0x06;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairRequest {
@@ -143,6 +145,9 @@ pub enum ClientMessage {
     },
     PhoneMirrorCaps {
         fast_touch: bool,
+    },
+    SetGamepadActive {
+        active: bool,
     },
 }
 

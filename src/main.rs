@@ -9,6 +9,7 @@ mod commands;
 mod config;
 mod desktop2;
 mod files_api;
+mod gamepad;
 mod input;
 mod media;
 mod pairing;
@@ -50,6 +51,10 @@ fn sync_ui(ui: &AppWindow, state: &Arc<HostState>) {
     ui.set_pairing_pin(SharedString::from(pairing::format_pin_display(&pin)));
     ui.set_qr_image(pairing::render_qr_image(&qr_payload));
     ui.set_server_running(state.server_running.load(Ordering::Relaxed));
+    ui.set_gamepad_driver_installed(state.gamepad.driver_installed.load(Ordering::Relaxed));
+    ui.set_gamepad_status(SharedString::from(
+        state.gamepad.status.lock().unwrap().as_str(),
+    ));
     ui.set_connected_device_name(SharedString::from(
         connected.as_ref().map(|d| d.name.as_str()).unwrap_or(""),
     ));
@@ -290,6 +295,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ai_mgr = Arc::new(ai_trackers::AiTrackerManager::new(cfg.ai_trackers.clone()));
     let ai_coding_mgr = Arc::new(ai_coding::AiCodingManager::new());
     let usb_wd = Arc::new(usb_watchdog::UsbWatchdog::new());
+    let gamepad_ctrl = Arc::new(gamepad::GamepadController::new(ui_notify.clone()));
     let (clip_hist_tx, _) = tokio::sync::watch::channel(Vec::new());
     let (notif_tx, _) = tokio::sync::watch::channel(Vec::new());
     let (phone_fs_tx, _) = broadcast::channel(32);
@@ -331,6 +337,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         phone_fs_tx,
         phone_mirror: mirror.clone(),
+        gamepad: gamepad_ctrl.clone(),
         server_running: AtomicBool::new(false),
         ui_notify,
     });
@@ -767,6 +774,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // ── Phone Mirror & Control callbacks ──
+    {
+        let st = state.clone();
+        ui.on_install_gamepad_driver(move || {
+            st.gamepad.install_driver_async();
+        });
+    }
+    {
+        let st = state.clone();
+        ui.on_check_gamepad_driver(move || {
+            st.gamepad.check_driver();
+        });
+    }
     {
         let m = mirror.clone();
         let st = state.clone();

@@ -61,6 +61,7 @@ enum class PhoneTab(val label: String) {
     Clipboard("Clipboard & Alerts"),
     Files("Files"),
     MacroPad("Macro Pad"),
+    Gamepad("Gamepad"),
     Connect("Connect"),
     Settings("Settings"),
 }
@@ -171,6 +172,13 @@ fun OneControllApp() {
             client = client,
             fullscreen = true,
             onToggleFullscreen = { macroFullscreen = it },
+        )
+        return
+    }
+    if (activeTab == PhoneTab.Gamepad) {
+        GamepadScreen(
+            client = client,
+            onExit = { activeTab = previousTab },
         )
         return
     }
@@ -317,6 +325,18 @@ fun OneControllApp() {
                         shape = RoundedCornerShape(12.dp)
                     )
                     NavigationDrawerItem(
+                        label = { Text("Gamepad Controller", fontWeight = FontWeight.Medium) },
+                        selected = activeTab == PhoneTab.Gamepad,
+                        onClick = {
+                            if (activeTab != PhoneTab.Gamepad) previousTab = activeTab
+                            activeTab = PhoneTab.Gamepad
+                            scope.launch { drawerState.close() }
+                        },
+                        icon = { Icon(Icons.Outlined.SportsEsports, contentDescription = null) },
+                        colors = drawerColors,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    NavigationDrawerItem(
                         label = { Text("Macro Pad & Commands", fontWeight = FontWeight.Medium) },
                         selected = activeTab == PhoneTab.MacroPad,
                         onClick = {
@@ -396,6 +416,7 @@ fun OneControllApp() {
                                 PhoneTab.Clipboard -> "Clipboard & Alerts"
                                 PhoneTab.Files -> "File Share"
                                 PhoneTab.MacroPad -> "Macro Pad"
+                                PhoneTab.Gamepad -> "Gamepad"
                                 PhoneTab.Connect -> "Connect"
                                 PhoneTab.Settings -> "Settings"
                                 else -> "OneControll"
@@ -511,6 +532,7 @@ fun OneControllApp() {
                         fullscreen = false,
                         onToggleFullscreen = { macroFullscreen = it },
                     )
+                    PhoneTab.Gamepad -> GamepadScreen(client = client, onExit = { activeTab = previousTab })
                     PhoneTab.Settings -> SettingsScreen(client = client, onClose = { activeTab = previousTab })
                 }
             }

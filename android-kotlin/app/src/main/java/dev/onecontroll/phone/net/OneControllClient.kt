@@ -48,6 +48,8 @@ const val BIN_SCREEN_JPEG: Byte = 0x01
 const val BIN_CAMERA_JPEG: Byte = 0x02
 const val BIN_MIC_PCM16: Byte = 0x03
 const val BIN_PHONE_SCREEN_JPEG: Byte = 0x04
+const val BIN_GAMEPAD_STATE: Byte = 0x05
+const val BIN_GAMEPAD_RUMBLE: Byte = 0x06
 
 data class DiscoveredPc(val pcName: String, val ip: String, val port: Int)
 data class SavedPc(val pcName: String, val ip: String, val port: Int, val token: String, val mac: String = "")
@@ -410,6 +412,9 @@ class OneControllClient(private val context: Context) {
     data class RemoteMirrorConfig(val enabled: Boolean, val maxHeight: Int = 720, val fps: Int = 30)
     private val _remoteMirrorRequest = MutableSharedFlow<RemoteMirrorConfig>(extraBufferCapacity = 4)
     val remoteMirrorRequest = _remoteMirrorRequest.asSharedFlow()
+
+    private val _gamepadRumble = MutableSharedFlow<Pair<Int, Int>>(extraBufferCapacity = 16)
+    val gamepadRumble = _gamepadRumble.asSharedFlow()
 
     private fun loadSavedPcs(): List<SavedPc> {
         val raw = prefs.getString("saved_pcs", "[]") ?: "[]"
@@ -989,6 +994,12 @@ class OneControllClient(private val context: Context) {
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val arr = bytes.toByteArray()
+                if (arr.size >= 3 && arr[0] == BIN_GAMEPAD_RUMBLE) {
+                    val large = arr[1].toInt() and 0xFF
+                    val small = arr[2].toInt() and 0xFF
+                    _gamepadRumble.tryEmit(large to small)
+                    return
+                }
                 if (arr.size > 1 && arr[0] == BIN_SCREEN_JPEG) {
                     // Always keep ONLY the newest frame and pipeline ACK before decode so the PC
                     // transmits frame N+1 in parallel while Android decodes frame N!
@@ -1086,6 +1097,44 @@ class OneControllClient(private val context: Context) {
         System.arraycopy(payload, 0, framed, 1, length)
         return socket.send(framed.toByteString(0, framed.size))
     }
+
+    private val gamepadPacket = ByteArray(14).apply { this[0] = BIN_GAMEPAD_STATE }
+
+    fun sendGamepadState(
+        mode: Int,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    ): Boolean {
+        val socket = ws ?: return false
+        if (socket.queueSize() > 16_384L) return false
+        gamepadPacket[0] = BIN_GAMEPAD_STATE
+        gamepadPacket[1] = (mode and 0xFF).toByte()
+        gamepadPacket[2] = (buttons and 0xFF).toByte()
+        gamepadPacket[3] = ((buttons ushr 8) and 0xFF).toByte()
+        gamepadPacket[4] = (lt.coerceIn(0, 255) and 0xFF).toByte()
+        gamepadPacket[5] = (rt.coerceIn(0, 255) and 0xFF).toByte()
+        val clx = lx.coerceIn(-32768, 32767)
+        val cly = ly.coerceIn(-32768, 32767)
+        val crx = rx.coerceIn(-32768, 32767)
+        val cry = ry.coerceIn(-32768, 32767)
+        gamepadPacket[6] = (clx and 0xFF).toByte()
+        gamepadPacket[7] = ((clx ushr 8) and 0xFF).toByte()
+        gamepadPacket[8] = (cly and 0xFF).toByte()
+        gamepadPacket[9] = ((cly ushr 8) and 0xFF).toByte()
+        gamepadPacket[10] = (crx and 0xFF).toByte()
+        gamepadPacket[11] = ((crx ushr 8) and 0xFF).toByte()
+        gamepadPacket[12] = (cry and 0xFF).toByte()
+        gamepadPacket[13] = ((cry ushr 8) and 0xFF).toByte()
+        return socket.send(gamepadPacket.toByteString(0, 14))
+    }
+
+    fun setGamepadActive(active: Boolean) =
+        sendJson(JSONObject().put("type", "set_gamepad_active").put("active", active))
 
     fun sendPhoneMirrorCaps(fastTouch: Boolean) {
         sendJson(JSONObject().put("type", "phone_mirror_caps").put("fast_touch", fastTouch))

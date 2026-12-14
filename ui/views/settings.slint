@@ -118,6 +118,10 @@ export component SettingsView inherits ScrollView {
     callback set-sync-theme(bool);
     callback permissions-changed();
     callback open-download-folder();
+    in property <bool> gamepad-driver-installed: false;
+    in property <string> gamepad-status: "Checking ViGEmBus driver...";
+    callback install-gamepad-driver();
+    callback check-gamepad-driver();
 
     VerticalLayout {
         padding: Theme.space-xl;
@@ -375,6 +379,58 @@ export component SettingsView inherits ScrollView {
                     alignment: space-between;
                     Text { text: "Host endpoint"; color: Theme.text-secondary; font-size: Theme.font-xs; }
                     Text { text: root.lan-address; color: Theme.accent; font-size: Theme.font-xs; font-family: "Consolas"; }
+                }
+            }
+        }
+
+        // Virtual Gamepad (ViGEmBus)
+        SurfacePanel {
+            VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-md;
+
+                SectionHeader {
+                    title: "Virtual Gamepad (Xbox 360 / PS5 / Switch)";
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space-md;
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: root.gamepad-driver-installed ? "ViGEmBus Driver Installed" : "ViGEmBus Driver Required";
+                            color: root.gamepad-driver-installed ? Theme.accent : Theme.text-primary;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.gamepad-status;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                label: "Check";
+                                variant: "secondary";
+                                clicked => { root.check-gamepad-driver(); }
+                            }
+                        }
+                        if !root.gamepad-driver-installed : VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                label: "Install ViGEmBus";
+                                variant: "primary";
+                                clicked => { root.install-gamepad-driver(); }
+                            }
+                        }
+                    }
                 }
             }
         }

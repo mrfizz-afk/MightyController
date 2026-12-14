@@ -9,8 +9,8 @@ use crate::media::MediaReceiver;
 use crate::pairing;
 use crate::protocol::{
     ClientMessage, ClipboardEntry, DiscoveryReply, NotificationItem, PairRequest, PairResponse,
-    PhoneFsEntry, PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG, BIN_MIC_PCM16,
-    BIN_PHONE_SCREEN_JPEG,
+    PhoneFsEntry, PublicCommand, RemoteFileEntry, ServerMessage, BIN_CAMERA_JPEG,
+    BIN_GAMEPAD_RUMBLE, BIN_GAMEPAD_STATE, BIN_MIC_PCM16, BIN_PHONE_SCREEN_JPEG,
 };
 use crate::screen::ScreenStreamer;
 use crate::stats::{self, StatsMonitor};
@@ -89,6 +89,7 @@ pub struct HostState {
     pub phone_fs: Mutex<PhoneFsState>,
     pub phone_fs_tx: broadcast::Sender<ServerMessage>,
     pub phone_mirror: Arc<crate::phone_mirror::PhoneMirrorController>,
+    pub gamepad: Arc<crate::gamepad::GamepadController>,
     pub server_running: std::sync::atomic::AtomicBool,
     pub ui_notify: Arc<dyn Fn() + Send + Sync>,
 }
@@ -515,6 +516,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
     let mut clip_hist_rx = state.clipboard_history_tx.subscribe();
     let mut notif_rx = state.notifications_tx.subscribe();
     let mut phone_fs_rx = state.phone_fs_tx.subscribe();
+    let mut rumble_rx = state.gamepad.rumble_tx.subscribe();
     let mut input_ctrl = InputController::new().ok();
 
     // Auto-load phone storage root as soon as phone connects
@@ -568,6 +570,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
                                 BIN_PHONE_SCREEN_JPEG => {
                                     state.phone_mirror.push_ws_frame(payload.to_vec());
                                 }
+                                BIN_GAMEPAD_STATE => {
+                                    state.gamepad.push_binary_state(payload);
+                                }
                                 _ => {}
                             }
                         }
@@ -582,6 +587,12 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
                     if sender.send(Message::Text(json.into())).await.is_err() {
                         break;
                     }
+                }
+            }
+            Ok((large, small)) = rumble_rx.recv() => {
+                let frame = vec![BIN_GAMEPAD_RUMBLE, large, small];
+                if sender.send(Message::Binary(frame.into())).await.is_err() {
+                    break;
                 }
             }
             Ok(()) = stats_rx.changed() => {
@@ -672,6 +683,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HostState>, device: Trus
     state.media.camera_active.store(false, Ordering::Relaxed);
     state.media.vcam.set_stream_active(false);
     state.stats.active.store(false, Ordering::Relaxed);
+    state.gamepad.disconnect_virtual();
+    state.phone_mirror.fast_touch.store(false, Ordering::Relaxed);
     *state.connected_device.lock().unwrap() = None;
     {
         let mut fs = state.phone_fs.lock().unwrap();
@@ -1616,6 +1629,12 @@ fn handle_client_message(
                 .fast_touch
                 .store(fast_touch, Ordering::Relaxed);
             (state.ui_notify)();
+            None
+        }
+        ClientMessage::SetGamepadActive { active } => {
+            if !active {
+                state.gamepad.disconnect_virtual();
+            }
             None
         }
     }
