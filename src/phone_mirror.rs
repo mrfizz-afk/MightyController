@@ -10,10 +10,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct PhoneMirrorController {
     pub active: Arc<AtomicBool>,
     pub serial: Arc<Mutex<String>>,
+    pub adb_devices: Arc<Mutex<Vec<String>>>,
     pub status: Arc<Mutex<String>>,
     pub device_width: Arc<AtomicU32>,
     pub device_height: Arc<AtomicU32>,
     pub fps: Arc<AtomicU32>,
+    pub target_resolution: Arc<AtomicU32>,
+    pub target_fps: Arc<AtomicU32>,
     ws_last_frame_ms: Arc<std::sync::atomic::AtomicU64>,
     ws_suppressed_until_ms: Arc<std::sync::atomic::AtomicU64>,
     ws_frame_tx: tokio::sync::watch::Sender<Arc<Vec<u8>>>,
@@ -26,7 +29,8 @@ impl PhoneMirrorController {
         frame_notify: Arc<dyn Fn(u32, u32, Vec<u8>) + Send + Sync>,
         ui_notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let initial_serial = detect_first_adb_device().unwrap_or_default();
+        let devices = detect_all_adb_devices();
+        let initial_serial = devices.first().cloned().unwrap_or_default();
         let initial_status = if initial_serial.is_empty() {
             "No ADB phone detected — connect USB, Wireless ADB, or cast from phone app".into()
         } else {
@@ -39,6 +43,8 @@ impl PhoneMirrorController {
         let dev_w = Arc::new(AtomicU32::new(1080));
         let dev_h = Arc::new(AtomicU32::new(2400));
         let fps = Arc::new(AtomicU32::new(0));
+        let target_resolution = Arc::new(AtomicU32::new(720));
+        let target_fps = Arc::new(AtomicU32::new(30));
         let status = Arc::new(Mutex::new(initial_status));
 
         Self::spawn_ws_decoder(
@@ -55,10 +61,13 @@ impl PhoneMirrorController {
         Self {
             active,
             serial: Arc::new(Mutex::new(initial_serial)),
+            adb_devices: Arc::new(Mutex::new(devices)),
             status,
             device_width: dev_w,
             device_height: dev_h,
             fps,
+            target_resolution,
+            target_fps,
             ws_last_frame_ms,
             ws_suppressed_until_ms,
             ws_frame_tx,
@@ -117,17 +126,18 @@ impl PhoneMirrorController {
                         (frame_notify)(w, h, rgb.into_raw());
 
                         frames_in_sec += 1;
-                        if fps_start.elapsed() >= Duration::from_secs(1) {
-                            fps_atom.store(frames_in_sec, Ordering::Relaxed);
+                        let elapsed = fps_start.elapsed();
+                        if elapsed >= Duration::from_millis(500) {
+                            let cur_fps = ((frames_in_sec as f64 / elapsed.as_secs_f64()).round() as u32).max(1);
+                            fps_atom.store(cur_fps, Ordering::Relaxed);
                             frames_in_sec = 0;
                             fps_start = Instant::now();
                             *status.lock().unwrap() = format!(
-                                "Live Wi-Fi/USB · {}×{} · {} fps",
+                                "Live Cast · {}×{} · {} FPS",
                                 w,
                                 h,
-                                fps_atom.load(Ordering::Relaxed)
+                                cur_fps
                             );
-                            let _ = active.load(Ordering::Relaxed);
                             (ui_notify)();
                         }
                     }
@@ -137,19 +147,64 @@ impl PhoneMirrorController {
     }
 
     pub fn refresh_devices(&self) -> String {
-        if let Some(dev) = detect_first_adb_device() {
-            *self.serial.lock().unwrap() = dev.clone();
-            let msg = format!("Detected ADB device: {}", dev);
+        let devices = detect_all_adb_devices();
+        *self.adb_devices.lock().unwrap() = devices.clone();
+        let cur = self.serial.lock().unwrap().clone();
+        let chosen = if !cur.is_empty() && devices.contains(&cur) {
+            cur
+        } else {
+            devices.first().cloned().unwrap_or_default()
+        };
+        *self.serial.lock().unwrap() = chosen.clone();
+        if !chosen.is_empty() {
+            let msg = if devices.len() > 1 {
+                format!("{} ADB devices found · active: {}", devices.len(), chosen)
+            } else {
+                format!("Detected ADB device: {}", chosen)
+            };
             *self.status.lock().unwrap() = msg.clone();
             (self.ui_notify)();
             msg
         } else {
-            *self.serial.lock().unwrap() = String::new();
             let msg = "No ADB device found (enable USB Debugging or Wireless ADB)".to_string();
             *self.status.lock().unwrap() = msg.clone();
             (self.ui_notify)();
             msg
         }
+    }
+
+    pub fn select_device(&self, target_serial: &str) {
+        let clean = target_serial.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let was_active = self.active.load(Ordering::Relaxed);
+        *self.serial.lock().unwrap() = clean.clone();
+        *self.status.lock().unwrap() = format!("Selected ADB device: {}", clean);
+        (self.ui_notify)();
+        if was_active {
+            self.stop();
+            std::thread::sleep(Duration::from_millis(80));
+            self.start();
+        }
+    }
+
+    pub fn set_resolution(&self, res: u32) {
+        let clamped = match res {
+            480 | 720 | 1080 => res,
+            _ => 720,
+        };
+        self.target_resolution.store(clamped, Ordering::Relaxed);
+        (self.ui_notify)();
+    }
+
+    pub fn set_target_fps(&self, fps: u32) {
+        let clamped = match fps {
+            15 | 30 | 60 => fps,
+            _ => 30,
+        };
+        self.target_fps.store(clamped, Ordering::Relaxed);
+        (self.ui_notify)();
     }
 
     pub fn connect_wireless_adb(&self, target: &str) {
@@ -235,6 +290,8 @@ impl PhoneMirrorController {
         let status = self.status.clone();
         let frame_notify = self.frame_notify.clone();
         let ui_notify = self.ui_notify.clone();
+        let target_res = self.target_resolution.clone();
+        let target_fps = self.target_fps.clone();
 
         // Pipeline decode on a separate worker so ADB capture never waits for image decoding.
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
@@ -246,6 +303,7 @@ impl PhoneMirrorController {
         let status_dec = status.clone();
         let frame_notify_dec = frame_notify.clone();
         let ui_notify_dec = ui_notify.clone();
+        let res_dec = target_res.clone();
 
         std::thread::spawn(move || {
             let mut frames_in_sec = 0u32;
@@ -254,22 +312,25 @@ impl PhoneMirrorController {
                 if !active_dec.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&buf, 540) {
+                let max_edge = res_dec.load(Ordering::Relaxed).clamp(360, 1080);
+                if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&buf, max_edge) {
                     dev_w_dec.store(orig_w, Ordering::Relaxed);
                     dev_h_dec.store(orig_h, Ordering::Relaxed);
                     (frame_notify_dec)(sw, sh, rgb);
 
                     frames_in_sec += 1;
-                    if fps_start.elapsed() >= Duration::from_secs(1) {
-                        fps_dec.store(frames_in_sec, Ordering::Relaxed);
+                    let elapsed = fps_start.elapsed();
+                    if elapsed >= Duration::from_millis(600) {
+                        let cur_fps = ((frames_in_sec as f64 / elapsed.as_secs_f64()).round() as u32).max(1);
+                        fps_dec.store(cur_fps, Ordering::Relaxed);
                         frames_in_sec = 0;
                         fps_start = Instant::now();
                         *status_dec.lock().unwrap() = format!(
-                            "Live ADB · {} · {}×{} · {} fps",
+                            "Live ADB · {} · {}×{} · {} FPS",
                             ser_dec,
-                            orig_w,
-                            orig_h,
-                            fps_dec.load(Ordering::Relaxed)
+                            sw,
+                            sh,
+                            cur_fps
                         );
                         (ui_notify_dec)();
                     }
@@ -278,25 +339,29 @@ impl PhoneMirrorController {
                     let orig_h = img.height();
                     dev_w_dec.store(orig_w, Ordering::Relaxed);
                     dev_h_dec.store(orig_h, Ordering::Relaxed);
-                    let scaled = if orig_h > 540 || orig_w > 540 {
-                        img.thumbnail(540, 540)
+                    let scaled = if orig_h > max_edge || orig_w > max_edge {
+                        img.thumbnail(max_edge, max_edge)
                     } else {
                         img
                     };
                     let rgb = scaled.to_rgb8();
-                    (frame_notify_dec)(rgb.width(), rgb.height(), rgb.into_raw());
+                    let sw = rgb.width();
+                    let sh = rgb.height();
+                    (frame_notify_dec)(sw, sh, rgb.into_raw());
 
                     frames_in_sec += 1;
-                    if fps_start.elapsed() >= Duration::from_secs(1) {
-                        fps_dec.store(frames_in_sec, Ordering::Relaxed);
+                    let elapsed = fps_start.elapsed();
+                    if elapsed >= Duration::from_millis(600) {
+                        let cur_fps = ((frames_in_sec as f64 / elapsed.as_secs_f64()).round() as u32).max(1);
+                        fps_dec.store(cur_fps, Ordering::Relaxed);
                         frames_in_sec = 0;
                         fps_start = Instant::now();
                         *status_dec.lock().unwrap() = format!(
-                            "Live ADB · {} · {}×{} · {} fps",
+                            "Live ADB · {} · {}×{} · {} FPS (Tip: connect phone app for 30/60fps)",
                             ser_dec,
-                            orig_w,
-                            orig_h,
-                            fps_dec.load(Ordering::Relaxed)
+                            sw,
+                            sh,
+                            cur_fps
                         );
                         (ui_notify_dec)();
                     }
@@ -317,6 +382,7 @@ impl PhoneMirrorController {
                     continue;
                 }
 
+                let frame_start = Instant::now();
                 let mut cmd = Command::new(&adb);
                 if is_wifi_adb {
                     cmd.args(["-s", &ser, "exec-out", "screencap", "-p"]);
@@ -328,6 +394,13 @@ impl PhoneMirrorController {
                 match out {
                     Ok(o) if o.status.success() && o.stdout.len() > 16 => {
                         let _ = raw_tx.try_send(o.stdout);
+                        let min_frame = Duration::from_millis(
+                            (1000u64 / target_fps.load(Ordering::Relaxed).clamp(15, 60) as u64).max(10),
+                        );
+                        let took = frame_start.elapsed();
+                        if took < min_frame {
+                            std::thread::sleep(min_frame - took);
+                        }
                     }
                     Ok(_) => {
                         *status.lock().unwrap() = format!("Screen capture paused ({})", ser);
@@ -596,23 +669,32 @@ pub fn find_adb_exe() -> Option<PathBuf> {
     None
 }
 
-pub fn detect_first_adb_device() -> Option<String> {
-    let adb = find_adb_exe()?;
-    let out = Command::new(adb)
+pub fn detect_all_adb_devices() -> Vec<String> {
+    let Some(adb) = find_adb_exe() else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(adb)
         .arg("devices")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut list = Vec::new();
     for line in text.lines().skip(1) {
         let mut parts = line.split_whitespace();
         if let (Some(serial), Some(state)) = (parts.next(), parts.next()) {
             if state == "device" {
-                return Some(serial.to_string());
+                list.push(serial.to_string());
             }
         }
     }
-    None
+    list
+}
+
+pub fn detect_first_adb_device() -> Option<String> {
+    detect_all_adb_devices().into_iter().next()
 }
 
 /// Decodes Android raw `screencap` output (12- or 16-byte header + RGBA8888 pixels) with fast

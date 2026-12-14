@@ -207,8 +207,22 @@ pub enum ServerMessage {
         is_light: bool,
     },
     AudioOutputChanged { name: String },
-    SetPhoneMirror { enabled: bool },
+    SetPhoneMirror {
+        enabled: bool,
+        #[serde(default = "default_mirror_res")]
+        max_height: u32,
+        #[serde(default = "default_mirror_fps")]
+        fps: u32,
+    },
     Error { message: String },
+}
+
+fn default_mirror_res() -> u32 {
+    720
+}
+
+fn default_mirror_fps() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

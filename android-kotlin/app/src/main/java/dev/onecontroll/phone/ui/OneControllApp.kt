@@ -112,13 +112,15 @@ fun OneControllApp() {
     }
 
     LaunchedEffect(Unit) {
-        client.remoteMirrorRequest.collect { enabled ->
-            if (enabled && !OneControllSession.phoneMirrorActive.value) {
+        client.remoteMirrorRequest.collect { cfg ->
+            val streamer = OneControllSession.screenMirror(context)
+            streamer.configure(cfg.maxHeight, cfg.fps)
+            if (cfg.enabled && !OneControllSession.phoneMirrorActive.value) {
                 val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
                 if (mgr != null) {
                     remoteProjectionLauncher.launch(mgr.createScreenCaptureIntent())
                 }
-            } else if (!enabled && OneControllSession.phoneMirrorActive.value) {
+            } else if (!cfg.enabled && OneControllSession.phoneMirrorActive.value) {
                 OneControllSession.stopPhoneMirror(context)
             }
         }

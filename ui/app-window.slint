@@ -116,6 +116,10 @@ export component AppWindow inherits Window {
     in property <string> mirror-serial: "";
     in property <string> mirror-status: "No ADB phone detected";
     in property <image> mirror-frame;
+    in property <int> mirror-fps: 0;
+    in property <int> mirror-resolution: 720;
+    in property <int> mirror-target-fps: 30;
+    in property <[string]> mirror-adb-devices: [];
 
     // Theme & Settings state
     in-out property <string> theme-id: "graphite";
@@ -164,6 +168,9 @@ export component AppWindow inherits Window {
     callback add-command(string, string, string);
     callback toggle-mirror();
     callback refresh-adb();
+    callback select-adb-device(string);
+    callback set-mirror-resolution(int);
+    callback set-mirror-fps(int);
     callback connect-wireless-adb(string);
     callback phone-tap(float, float);
     callback phone-swipe(float, float, float, float);
@@ -468,8 +475,15 @@ export component AppWindow inherits Window {
                 mirror-serial: root.mirror-serial;
                 mirror-status: root.mirror-status;
                 mirror-frame: root.mirror-frame;
+                mirror-fps: root.mirror-fps;
+                mirror-resolution: root.mirror-resolution;
+                mirror-target-fps: root.mirror-target-fps;
+                mirror-adb-devices: root.mirror-adb-devices;
                 toggle-mirror => { root.toggle-mirror(); }
                 refresh-adb => { root.refresh-adb(); }
+                select-adb-device(ser) => { root.select-adb-device(ser); }
+                set-mirror-resolution(res) => { root.set-mirror-resolution(res); }
+                set-mirror-fps(fps) => { root.set-mirror-fps(fps); }
                 connect-wireless-adb(ip) => { root.connect-wireless-adb(ip); }
                 phone-tap(x, y) => { root.phone-tap(x, y); }
                 phone-swipe(x1, y1, x2, y2) => { root.phone-swipe(x1, y1, x2, y2); }

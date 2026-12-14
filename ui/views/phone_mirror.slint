@@ -44,9 +44,14 @@ export component PhoneMirrorView inherits ScrollView {
     in property <string> mirror-serial: "";
     in property <string> mirror-status: "No ADB phone detected";
     in property <image> mirror-frame;
+    in property <int> mirror-fps: 0;
+    in property <int> mirror-resolution: 720;
+    in property <int> mirror-target-fps: 30;
+    in property <[string]> mirror-adb-devices: [];
 
     in-out property <string> adb-ip-input: "";
     in-out property <string> phone-text-input: "";
+    private property <bool> adb-dropdown-open: false;
 
     // Pointer drag state for click vs swipe
     property <float> press-nx: 0.0;
@@ -54,6 +59,9 @@ export component PhoneMirrorView inherits ScrollView {
 
     callback toggle-mirror();
     callback refresh-adb();
+    callback select-adb-device(string);
+    callback set-mirror-resolution(int);
+    callback set-mirror-fps(int);
     callback connect-wireless-adb(string);
     callback phone-tap(float, float);
     callback phone-swipe(float, float, float, float);
@@ -98,7 +106,7 @@ export component PhoneMirrorView inherits ScrollView {
                 VerticalLayout {
                     alignment: center;
                     StatusPill {
-                        label: root.mirror-active ? "Mirroring Live" : (root.mirror-serial != "" ? root.mirror-serial : "No ADB");
+                        label: root.mirror-active ? "\{root.mirror-fps} FPS · \{root.mirror-resolution}p" : (root.mirror-serial != "" ? root.mirror-serial : "No ADB");
                         active: root.mirror-active;
                         warning: !root.mirror-active && root.mirror-serial == "";
                     }
@@ -143,6 +151,25 @@ export component PhoneMirrorView inherits ScrollView {
                             height: 100%;
                             source: root.mirror-frame;
                             image-fit: contain;
+                        }
+
+                        if root.mirror-active : Rectangle {
+                            x: parent.width - self.width - 10px;
+                            y: 10px;
+                            height: 22px;
+                            width: fps-lbl.preferred-width + 14px;
+                            border-radius: 11px;
+                            background: #0B1016CC;
+                            border-width: 1px;
+                            border-color: Theme.accent-border;
+                            fps-lbl := Text {
+                                text: "\{root.mirror-fps} FPS";
+                                color: Theme.accent;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
 
                         if !root.mirror-active : VerticalLayout {
@@ -270,6 +297,87 @@ export component PhoneMirrorView inherits ScrollView {
                             }
                         }
 
+                        if root.mirror-adb-devices.length > 0 : VerticalLayout {
+                            spacing: 4px;
+
+                            Rectangle {
+                                height: 36px;
+                                border-radius: Theme.radius-sm;
+                                background: drop-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                                border-width: 1px;
+                                border-color: root.adb-dropdown-open ? Theme.accent-border : Theme.border-subtle;
+
+                                drop-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.adb-dropdown-open = !root.adb-dropdown-open; }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: root.mirror-adb-devices.length > 1 ? "Device (\{root.mirror-adb-devices.length}): \{root.mirror-serial}" : "Device: \{root.mirror-serial}";
+                                        color: Theme.text-primary;
+                                        font-size: Theme.font-xs;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.adb-dropdown-open ? "▲" : "▼";
+                                        color: Theme.text-secondary;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            if root.adb-dropdown-open : Rectangle {
+                                border-radius: Theme.radius-sm;
+                                background: Theme.bg-canvas;
+                                border-width: 1px;
+                                border-color: Theme.border-strong;
+
+                                VerticalLayout {
+                                    padding: 4px;
+                                    spacing: 2px;
+                                    for dev in root.mirror-adb-devices : Rectangle {
+                                        height: 32px;
+                                        border-radius: 6px;
+                                        background: dev == root.mirror-serial ? Theme.bg-elevated : (item-ta.has-hover ? Theme.bg-hover : transparent);
+                                        item-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.adb-dropdown-open = false;
+                                                root.select-adb-device(dev);
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: space-between;
+                                            Text {
+                                                text: dev;
+                                                color: dev == root.mirror-serial ? Theme.accent : Theme.text-primary;
+                                                font-size: Theme.font-xs;
+                                                font-weight: dev == root.mirror-serial ? 700 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if dev == root.mirror-serial : Text {
+                                                text: "Active";
+                                                color: Theme.accent;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         HorizontalLayout {
                             spacing: Theme.space-sm;
                             TextField {
@@ -282,6 +390,64 @@ export component PhoneMirrorView inherits ScrollView {
                                 variant: "secondary";
                                 enabled: root.adb-ip-input != "";
                                 clicked => { root.connect-wireless-adb(root.adb-ip-input); }
+                            }
+                        }
+
+                        // Stream Resolution & FPS Controls
+                        HorizontalLayout {
+                            spacing: Theme.space-md;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+                                Text {
+                                    text: "Res:";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    vertical-alignment: center;
+                                }
+                                ControlChip {
+                                    label: "480p";
+                                    variant: root.mirror-resolution == 480 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-resolution(480); }
+                                }
+                                ControlChip {
+                                    label: "720p";
+                                    variant: root.mirror-resolution == 720 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-resolution(720); }
+                                }
+                                ControlChip {
+                                    label: "1080p";
+                                    variant: root.mirror-resolution == 1080 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-resolution(1080); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: end;
+                                Text {
+                                    text: "FPS:";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-xs;
+                                    vertical-alignment: center;
+                                }
+                                ControlChip {
+                                    label: "15";
+                                    variant: root.mirror-target-fps == 15 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-fps(15); }
+                                }
+                                ControlChip {
+                                    label: "30";
+                                    variant: root.mirror-target-fps == 30 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-fps(30); }
+                                }
+                                ControlChip {
+                                    label: "60";
+                                    variant: root.mirror-target-fps == 60 ? "primary" : "secondary";
+                                    clicked => { root.set-mirror-fps(60); }
+                                }
                             }
                         }
                     }

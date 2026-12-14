@@ -263,6 +263,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ui.set_mirror_active(m.active.load(Ordering::Relaxed));
                 ui.set_mirror_serial(SharedString::from(m.serial.lock().unwrap().as_str()));
                 ui.set_mirror_status(SharedString::from(m.status.lock().unwrap().as_str()));
+                ui.set_mirror_fps(m.fps.load(Ordering::Relaxed) as i32);
+                ui.set_mirror_resolution(m.target_resolution.load(Ordering::Relaxed) as i32);
+                ui.set_mirror_target_fps(m.target_fps.load(Ordering::Relaxed) as i32);
+                let devs: Vec<SharedString> = m
+                    .adb_devices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| SharedString::from(s.as_str()))
+                    .collect();
+                ui.set_mirror_adb_devices(ModelRc::new(VecModel::from(devs)));
             }
         });
     });
@@ -757,15 +768,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         let m = mirror.clone();
         let st = state.clone();
         ui.on_toggle_mirror(move || {
+            let max_height = m.target_resolution.load(Ordering::Relaxed);
+            let fps = m.target_fps.load(Ordering::Relaxed);
             if m.active.load(Ordering::Relaxed) {
-                let _ = st
-                    .phone_fs_tx
-                    .send(protocol::ServerMessage::SetPhoneMirror { enabled: false });
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::SetPhoneMirror {
+                    enabled: false,
+                    max_height,
+                    fps,
+                });
                 m.stop();
             } else {
-                let _ = st
-                    .phone_fs_tx
-                    .send(protocol::ServerMessage::SetPhoneMirror { enabled: true });
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::SetPhoneMirror {
+                    enabled: true,
+                    max_height,
+                    fps,
+                });
                 m.start();
             }
         });
@@ -774,6 +791,40 @@ fn main() -> Result<(), Box<dyn Error>> {
         let m = mirror.clone();
         ui.on_refresh_adb(move || {
             let _ = m.refresh_devices();
+        });
+    }
+    {
+        let m = mirror.clone();
+        ui.on_select_adb_device(move |ser| {
+            m.select_device(ser.as_str());
+        });
+    }
+    {
+        let m = mirror.clone();
+        let st = state.clone();
+        ui.on_set_mirror_resolution(move |res| {
+            m.set_resolution(res as u32);
+            if m.active.load(Ordering::Relaxed) {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::SetPhoneMirror {
+                    enabled: true,
+                    max_height: m.target_resolution.load(Ordering::Relaxed),
+                    fps: m.target_fps.load(Ordering::Relaxed),
+                });
+            }
+        });
+    }
+    {
+        let m = mirror.clone();
+        let st = state.clone();
+        ui.on_set_mirror_fps(move |fps| {
+            m.set_target_fps(fps as u32);
+            if m.active.load(Ordering::Relaxed) {
+                let _ = st.phone_fs_tx.send(protocol::ServerMessage::SetPhoneMirror {
+                    enabled: true,
+                    max_height: m.target_resolution.load(Ordering::Relaxed),
+                    fps: m.target_fps.load(Ordering::Relaxed),
+                });
+            }
         });
     }
     {
