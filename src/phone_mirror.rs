@@ -159,6 +159,8 @@ impl PhoneMirrorController {
             rt.block_on(async move {
                 let mut frames_in_sec = 0u32;
                 let mut fps_start = Instant::now();
+                let mut last_w = 0u32;
+                let mut last_h = 0u32;
                 while rx.changed().await.is_ok() {
                     let bytes = rx.borrow_and_update().clone();
                     if bytes.is_empty() {
@@ -170,10 +172,16 @@ impl PhoneMirrorController {
                     if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg) {
                         let w = img.width();
                         let h = img.height();
+                        let dims_changed = w != last_w || h != last_h;
+                        last_w = w;
+                        last_h = h;
                         dev_w.store(w, Ordering::Relaxed);
                         dev_h.store(h, Ordering::Relaxed);
                         let rgb = img.to_rgb8();
                         (frame_notify)(w, h, rgb.into_raw());
+                        if dims_changed {
+                            (ui_notify)();
+                        }
 
                         frames_in_sec += 1;
                         let elapsed = fps_start.elapsed();
@@ -360,15 +368,23 @@ impl PhoneMirrorController {
         std::thread::spawn(move || {
             let mut frames_in_sec = 0u32;
             let mut fps_start = Instant::now();
+            let mut last_w = 0u32;
+            let mut last_h = 0u32;
             while let Ok(buf) = raw_rx.recv() {
                 if !active_dec.load(Ordering::Relaxed) {
                     break;
                 }
                 let max_edge = res_dec.load(Ordering::Relaxed).clamp(360, 1080);
                 if let Some((orig_w, orig_h, sw, sh, rgb)) = decode_raw_screencap_fast(&buf, max_edge) {
+                    let dims_changed = orig_w != last_w || orig_h != last_h;
+                    last_w = orig_w;
+                    last_h = orig_h;
                     dev_w_dec.store(orig_w, Ordering::Relaxed);
                     dev_h_dec.store(orig_h, Ordering::Relaxed);
                     (frame_notify_dec)(sw, sh, rgb);
+                    if dims_changed {
+                        (ui_notify_dec)();
+                    }
 
                     frames_in_sec += 1;
                     let elapsed = fps_start.elapsed();
@@ -530,9 +546,20 @@ impl PhoneMirrorController {
         }
     }
 
+    fn current_oriented_physical_size(&self) -> (f32, f32) {
+        let pw = self.physical_width.load(Ordering::Relaxed).max(1);
+        let ph = self.physical_height.load(Ordering::Relaxed).max(1);
+        let dw = self.device_width.load(Ordering::Relaxed).max(1);
+        let dh = self.device_height.load(Ordering::Relaxed).max(1);
+        if (dw > dh) != (pw > ph) {
+            (ph as f32, pw as f32)
+        } else {
+            (pw as f32, ph as f32)
+        }
+    }
+
     pub fn tap_normalized(&self, nx: f32, ny: f32) {
-        let w = self.physical_width.load(Ordering::Relaxed).max(1) as f32;
-        let h = self.physical_height.load(Ordering::Relaxed).max(1) as f32;
+        let (w, h) = self.current_oriented_physical_size();
         let x = (nx.clamp(0.0, 1.0) * w).round() as u32;
         let y = (ny.clamp(0.0, 1.0) * h).round() as u32;
         self.run_adb_shell_async(vec![
@@ -544,8 +571,7 @@ impl PhoneMirrorController {
     }
 
     pub fn swipe_normalized(&self, x1: f32, y1: f32, x2: f32, y2: f32, duration_ms: u32) {
-        let w = self.physical_width.load(Ordering::Relaxed).max(1) as f32;
-        let h = self.physical_height.load(Ordering::Relaxed).max(1) as f32;
+        let (w, h) = self.current_oriented_physical_size();
         let px1 = (x1.clamp(0.0, 1.0) * w).round() as u32;
         let py1 = (y1.clamp(0.0, 1.0) * h).round() as u32;
         let px2 = (x2.clamp(0.0, 1.0) * w).round() as u32;

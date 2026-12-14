@@ -302,18 +302,6 @@ fun OneControllApp() {
                         shape = RoundedCornerShape(12.dp)
                     )
                     NavigationDrawerItem(
-                        label = { Text("Per-App Audio Mixer", fontWeight = FontWeight.Medium) },
-                        selected = activeTab == PhoneTab.AudioMixer,
-                        onClick = {
-                            activeTab = PhoneTab.AudioMixer
-                            if (connected) client.requestAudioSessions()
-                            scope.launch { drawerState.close() }
-                        },
-                        icon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
-                        colors = drawerColors,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    NavigationDrawerItem(
                         label = { Text("Clipboard & Alerts", fontWeight = FontWeight.Medium) },
                         selected = activeTab == PhoneTab.Clipboard,
                         onClick = {
@@ -890,8 +878,16 @@ fun TouchpadScreen(client: OneControllClient) {
     val connected by client.connected.collectAsState()
     val volumeLevel by client.volumeLevel.collectAsState()
     val volumeMuted by client.volumeMuted.collectAsState()
+    val audioSessions by client.audioSessions.collectAsState()
     var keyboardText by remember { mutableStateOf("") }
-    var sliderPos by remember(volumeLevel) { mutableFloatStateOf(volumeLevel.toFloat()) }
+    var sliderPos by remember { mutableFloatStateOf(volumeLevel.toFloat()) }
+    var masterDragging by remember { mutableStateOf(false) }
+    var masterTouchMs by remember { mutableLongStateOf(0L) }
+    var masterSentMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(volumeLevel) {
+        val settled = System.currentTimeMillis() - masterTouchMs > 500L
+        if (!masterDragging && settled) sliderPos = volumeLevel.toFloat()
+    }
 
     // Precision DPI & behavior settings (live-synced with Settings screen)
     var selectedDpi by remember { mutableIntStateOf(appPrefs.getInt("trackpad_dpi", 1200)) }
@@ -1201,7 +1197,14 @@ fun TouchpadScreen(client: OneControllClient) {
             }
 
             Surface(
-                onClick = { showVolumePanel = !showVolumePanel },
+                onClick = {
+                    val next = !showVolumePanel
+                    showVolumePanel = next
+                    if (next && connected) {
+                        client.requestVolume()
+                        client.requestAudioSessions()
+                    }
+                },
                 shape = RoundedCornerShape(12.dp),
                 color = if (showVolumePanel) OneColors.AccentContainer else OneColors.Surface,
                 border = BorderStroke(1.dp, if (showVolumePanel) OneColors.AccentBorder else OneColors.BorderSubtle),
@@ -1359,8 +1362,18 @@ fun TouchpadScreen(client: OneControllClient) {
                     Slider(
                         value = sliderPos,
                         onValueChange = { v ->
+                            masterDragging = true
+                            masterTouchMs = System.currentTimeMillis()
                             sliderPos = v
-                            client.setVolume(v.roundToInt())
+                            if (masterTouchMs - masterSentMs >= 55L) {
+                                masterSentMs = masterTouchMs
+                                client.setVolume(v.roundToInt())
+                            }
+                        },
+                        onValueChangeFinished = {
+                            masterDragging = false
+                            masterTouchMs = System.currentTimeMillis()
+                            client.setVolume(sliderPos.roundToInt())
                         },
                         valueRange = 0f..100f,
                         enabled = connected,
@@ -1374,6 +1387,135 @@ fun TouchpadScreen(client: OneControllClient) {
                         color = OneColors.TextSecondary,
                         modifier = Modifier.width(36.dp)
                     )
+                }
+
+                HorizontalDivider(color = OneColors.BorderSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Tune, contentDescription = null, tint = OneColors.Accent, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = if (audioSessions.isNotEmpty()) "Per-App Audio (${audioSessions.size})" else "Per-App Audio",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = OneColors.TextPrimary
+                        )
+                        if (audioOutputName.isNotBlank()) {
+                            Surface(
+                                onClick = { if (connected) client.switchAudioOutput() },
+                                shape = CircleShape,
+                                color = OneColors.Canvas,
+                                border = BorderStroke(1.dp, OneColors.BorderSubtle)
+                            ) {
+                                Text(
+                                    text = audioOutputName,
+                                    fontSize = 10.5.sp,
+                                    color = OneColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    IconButton(
+                        onClick = { if (connected) client.requestAudioSessions() },
+                        enabled = connected,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Refresh Apps", tint = OneColors.TextSecondary, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                if (audioSessions.isEmpty()) {
+                    Text(
+                        text = if (connected) "No active app audio streams on PC." else "Connect to PC to adjust app volumes.",
+                        fontSize = 11.5.sp,
+                        color = OneColors.TextMuted
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        audioSessions.forEach { app ->
+                            key(app.pid, app.name) {
+                                var localVol by remember { mutableFloatStateOf(app.volume.toFloat()) }
+                                var isDragging by remember { mutableStateOf(false) }
+                                var lastTouchMs by remember { mutableLongStateOf(0L) }
+                                var lastSentMs by remember { mutableLongStateOf(0L) }
+                                LaunchedEffect(app.volume) {
+                                    val settled = System.currentTimeMillis() - lastTouchMs > 500L
+                                    if (!isDragging && settled) localVol = app.volume.toFloat()
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = { client.setAppMute(app.pid, !app.muted) },
+                                        enabled = connected,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            if (app.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
+                                            contentDescription = "Mute ${app.name}",
+                                            tint = if (app.muted) OneColors.Danger else OneColors.Accent,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = app.name,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = OneColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.width(86.dp)
+                                    )
+                                    Slider(
+                                        value = localVol,
+                                        onValueChange = { v ->
+                                            isDragging = true
+                                            lastTouchMs = System.currentTimeMillis()
+                                            localVol = v
+                                            if (lastTouchMs - lastSentMs >= 55L) {
+                                                lastSentMs = lastTouchMs
+                                                client.setAppVolume(app.pid, v.roundToInt())
+                                            }
+                                        },
+                                        onValueChangeFinished = {
+                                            isDragging = false
+                                            lastTouchMs = System.currentTimeMillis()
+                                            client.setAppVolume(app.pid, localVol.roundToInt())
+                                        },
+                                        valueRange = 0f..100f,
+                                        enabled = connected,
+                                        modifier = Modifier.weight(1f).height(28.dp)
+                                    )
+                                    Text(
+                                        text = "${localVol.roundToInt()}%",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = OneColors.TextSecondary,
+                                        modifier = Modifier.width(34.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

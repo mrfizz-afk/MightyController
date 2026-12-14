@@ -4,13 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Display
+import android.view.WindowManager
 import dev.onecontroll.phone.net.BIN_PHONE_SCREEN_JPEG
 import dev.onecontroll.phone.net.OneControllClient
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +52,9 @@ class PhoneScreenStreamer(
     private var captureHandler: Handler? = null
     private var encodeExecutor = Executors.newSingleThreadExecutor()
     private var appContext: Context? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastCapW = 0
+    private var lastCapH = 0
 
     private val encoding = AtomicBoolean(false)
     private val lastFrameMs = AtomicLong(0L)
@@ -102,6 +109,22 @@ class PhoneScreenStreamer(
         captureThread = thread
         captureHandler = handler
 
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY && _active.value) {
+                    val (nw, nh) = currentScreenDims(context.applicationContext)
+                    if ((nw > nh) != (lastCapW > lastCapH)) {
+                        rebuildSurface()
+                    }
+                }
+            }
+        }
+        dm?.registerDisplayListener(listener, handler)
+        displayListener = listener
+
         if (!rebuildSurface()) {
             runCatching { proj.unregisterCallback(callback) }
             stop()
@@ -115,20 +138,36 @@ class PhoneScreenStreamer(
         return true
     }
 
+    private fun currentScreenDims(ctx: Context): Pair<Int, Int> {
+        val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.maximumWindowMetrics.bounds
+                return b.width().coerceAtLeast(360) to b.height().coerceAtLeast(360)
+            }
+            val pt = Point()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealSize(pt)
+            if (pt.x > 0 && pt.y > 0) return pt.x to pt.y
+        }
+        val m = ctx.resources.displayMetrics
+        return m.widthPixels.coerceAtLeast(360) to m.heightPixels.coerceAtLeast(360)
+    }
+
     private fun rebuildSurface(): Boolean {
         val ctx = appContext ?: return false
         val proj = projection ?: return false
         val handler = captureHandler ?: return false
 
-        val metrics = ctx.resources.displayMetrics
-        val srcW = metrics.widthPixels.coerceAtLeast(360)
-        val srcH = metrics.heightPixels.coerceAtLeast(640)
-        val density = metrics.densityDpi.coerceAtLeast(160)
+        val (srcW, srcH) = currentScreenDims(ctx)
+        val density = ctx.resources.displayMetrics.densityDpi.coerceAtLeast(160)
 
         val maxDim = _maxHeight.value.toFloat()
         val scale = (maxDim / maxOf(srcW, srcH).toFloat()).coerceAtMost(1f)
         val capW = ((srcW * scale).toInt() and 0xFFFE).coerceAtLeast(180)
         val capH = ((srcH * scale).toInt() and 0xFFFE).coerceAtLeast(180)
+        lastCapW = capW
+        lastCapH = capH
 
         val currentGen = gen.incrementAndGet()
         val oldReader = imageReader
@@ -265,6 +304,13 @@ class PhoneScreenStreamer(
         gen.incrementAndGet()
         _active.value = false
         _fps.value = 0
+        displayListener?.let { l ->
+            val dm = appContext?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            runCatching { dm?.unregisterDisplayListener(l) }
+        }
+        displayListener = null
+        lastCapW = 0
+        lastCapH = 0
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }

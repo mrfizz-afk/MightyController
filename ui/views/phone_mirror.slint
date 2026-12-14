@@ -167,6 +167,9 @@ export component PhoneMirrorView inherits ScrollView {
     private property <bool> adb-dropdown-open: false;
     private property <length> preview-width: 286px;
     private property <length> preview-height: 530px;
+    private property <bool> is-landscape: root.mirror-active && root.mirror-frame-w > root.mirror-frame-h;
+    private property <length> effective-preview-w: root.is-landscape ? clamp(root.preview-height * 0.92, 380px, 560px) : root.preview-width;
+    private property <length> effective-preview-h: root.is-landscape ? clamp(root.preview-width * 0.92, 220px, 340px) : root.preview-height;
     private property <length> drag-start-w: 286px;
     private property <length> drag-start-h: 530px;
     private property <length> drag-start-x: 0px;
@@ -252,7 +255,7 @@ export component PhoneMirrorView inherits ScrollView {
 
             // Left: Resizable Interactive Phone Bezel Canvas
             SurfacePanel {
-                width: root.preview-width + 32px;
+                width: root.effective-preview-w + 32px;
 
                 VerticalLayout {
                     padding: Theme.space-md;
@@ -301,8 +304,8 @@ export component PhoneMirrorView inherits ScrollView {
 
                     // Phone Screen Viewport (exact aspect-mapped touch + corner resize handle)
                     Rectangle {
-                        width: root.preview-width;
-                        height: root.preview-height;
+                        width: root.effective-preview-w;
+                        height: root.effective-preview-h;
                         border-radius: 18px;
                         border-width: 2px;
                         border-color: root.mirror-active ? Theme.accent-border : Theme.border-strong;
